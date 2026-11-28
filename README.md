@@ -475,10 +475,11 @@ script installs and changes, and why.
   for on-demand snapshots only; it does not set up recurring scheduled
   backups.
 - One snapshot per version of the script. Each snapshot records a hash of
-  `setup.sh`; when the newest one already belongs to this version, the run
-  says so and doesn't take another, because re-running the same version
-  changes nothing new. Run from a pipe (`bash <(curl …)`, as in the Quick
-  Start) the script can't read itself to hash, so every run snapshots.
+  `setup.sh` and the helper programs in `files/`; when the newest one already
+  belongs to this version, the run says so and doesn't take another, because
+  re-running the same version changes nothing new. Run as in the Quick Start
+  (`bash <(curl …)`), the hash is of the release it downloads, so the same
+  holds.
 - Two kept. After a new snapshot, the script deletes its own snapshots
   except the oldest (the closest to before it first ran) and the newest.
   Snapshots you take yourself are never touched: the script finds its own by

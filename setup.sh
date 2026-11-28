@@ -12,6 +12,19 @@
 set -uo pipefail
 
 # ─────────────────────────────────────────────
+# OPTIONS
+# ─────────────────────────────────────────────
+# --no-snapshot: skip the pre-change Timeshift snapshot, for a quick re-run by
+# someone who knows they don't need an undo point for it.
+NO_SNAPSHOT=false
+for arg in "$@"; do
+    case "$arg" in
+        --no-snapshot) NO_SNAPSHOT=true ;;
+        *) echo "Unknown option: $arg (supported: --no-snapshot)" >&2; exit 2 ;;
+    esac
+done
+
+# ─────────────────────────────────────────────
 # SOURCE FILES
 # ─────────────────────────────────────────────
 # The helper programs this script installs live next to it in files/, each
@@ -21,8 +34,11 @@ set -uo pipefail
 # release-please keeps SETUP_VERSION at the release this file belongs to.
 SETUP_VERSION="v1.17.0" # x-release-please-version
 SETUP_REPO="willardcsoriano/debian-intel-macbook-post-install"
-SETUP_FILES="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd -P)/files"
-if [ ! -d "$SETUP_FILES" ]; then
+# Found through the script's own path, symlinks followed. Run from a pipe it
+# has none (bash <(curl …) reads /dev/fd/N; curl | bash has no path at all).
+SETUP_SELF=$(readlink -f "${BASH_SOURCE[0]:-}" 2>/dev/null) || SETUP_SELF=""
+SETUP_FILES="${SETUP_SELF%/*}/files"
+if [ -z "$SETUP_SELF" ] || [ ! -f "$SETUP_SELF" ] || [ ! -d "$SETUP_FILES" ]; then
     SETUP_SRC=$(mktemp -d) || { echo "Could not create a temporary directory." >&2; exit 1; }
     echo "Downloading debian-intel-macbook-post-install $SETUP_VERSION..."
     if ! curl -fsSL "https://github.com/$SETUP_REPO/archive/refs/tags/$SETUP_VERSION.tar.gz" \
@@ -36,19 +52,6 @@ if [ ! -d "$SETUP_FILES" ]; then
     fi
     exec bash "$SETUP_SRC/setup.sh" "$@"
 fi
-
-# ─────────────────────────────────────────────
-# OPTIONS
-# ─────────────────────────────────────────────
-# --no-snapshot: skip the pre-change Timeshift snapshot, for a quick re-run by
-# someone who knows they don't need an undo point for it.
-NO_SNAPSHOT=false
-for arg in "$@"; do
-    case "$arg" in
-        --no-snapshot) NO_SNAPSHOT=true ;;
-        *) echo "Unknown option: $arg (supported: --no-snapshot)" >&2; exit 2 ;;
-    esac
-done
 
 # ─────────────────────────────────────────────
 # COLORS
@@ -164,7 +167,7 @@ install_helper() {
     ensure_file "$path" "$content" "$label"
     rc=$?
     [ $rc -eq 2 ] && return 2
-    if ! sudo test -x "$path" && ! sudo chmod 755 "$path"; then
+    if [ "$(sudo stat -c %a "$path" 2>/dev/null)" != 755 ] && ! sudo chmod 755 "$path"; then
         print_fail "$label (not executable)"
         FAILED+=("$label")
         return 2
@@ -772,8 +775,10 @@ fi
 #   read, nothing is skipped or deleted.
 SNAP_COMMENT="Before debian-intel-macbook-post-install setup.sh"
 SNAP_DIR="/timeshift/snapshots"
-SCRIPT_SUM=""
-[ -f "$0" ] && SCRIPT_SUM=$(sha256sum "$0" | cut -c1-12)
+# The version is setup.sh together with the helpers in files/ (see SOURCE
+# FILES): a change to either is a new version.
+SCRIPT_SUM=$({ sha256sum < "$SETUP_SELF"; (cd "$SETUP_FILES" && find . -type f -print0 | sort -z | xargs -0 sha256sum); } \
+    2>/dev/null | sha256sum | cut -c1-12)
 
 # This script's snapshots, oldest first (their names are timestamps).
 script_snapshots() {
