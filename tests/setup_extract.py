@@ -1,10 +1,18 @@
-"""Pull generated files out of setup.sh, so tests check what the script
-actually writes rather than a copy that can drift from it."""
+"""Read what setup.sh installs: the helper programs in files/, and the
+files it generates itself, pulled out of setup.sh, so tests check what the
+script actually writes rather than a copy that can drift from it."""
 import os
 import re
 import subprocess
 
 SETUP = os.path.join(os.path.dirname(__file__), "..", "setup.sh")
+FILES = os.path.join(os.path.dirname(__file__), "..", "files")
+
+
+def helper(name):
+    """A helper program as setup.sh installs it: files/usr/local/bin/NAME."""
+    with open(os.path.join(FILES, "usr", "local", "bin", name), encoding="utf-8") as f:
+        return f.read()
 
 
 def setup_text():

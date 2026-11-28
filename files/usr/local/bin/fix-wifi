@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# Managed by debian-intel-macbook-post-install -- re-running setup.sh rewrites it.
+set -euo pipefail
+
+# Wifi and Bluetooth recovery without a reboot. When wifi goes flaky,
+# NetworkManager and wpa_supplicant rarely crash: they keep reconnecting, to
+# the wrong thing, over and over. A reboot only helps because it forces one
+# fresh association; these force the same thing directly. Which one to use
+# is in the README, "When Something Goes Wrong".
+#
+#   fix-wifi              Disconnect and reconnect the wifi device. For wifi
+#                         that is connected but flaky: repeated drops, or
+#                         stuck roaming between access points of one network.
+#   fix-wifi --radio      Power-cycle the wifi radio (nmcli radio wifi off/on).
+#                         For when the driver itself refuses to associate:
+#                         wpa_supplicant logs "Association request to the
+#                         driver failed" against every network, which a
+#                         reconnect cannot reach. wifi-watchdog runs this
+#                         automatically.
+#   fix-wifi --bluetooth  Power-cycle Bluetooth. For a phone tether (Bluetooth
+#                         NAP) that fails with "Input/output error".
+
+fix_wifi() {
+    local dev
+    dev="$(nmcli -t -f DEVICE,TYPE device status | awk -F: '$2=="wifi"{print $1; exit}')"
+    if [ -z "$dev" ]; then
+        echo "No wifi device found." >&2
+        exit 1
+    fi
+    echo "Reconnecting $dev..."
+    nmcli device disconnect "$dev" || true
+    nmcli device connect "$dev"
+    echo "Done."
+}
+
+fix_radio() {
+    echo "Power-cycling wifi radio..."
+    nmcli radio wifi off || true
+    sleep 2
+
+    # Turning the radio back on can be refused (polkit refuses it while the
+    # session is inactive, for one), which would leave wifi off with no sign
+    # of why. So check that it took, retry, and fail loudly if it never does.
+    # Every nmcli call is guarded so a refusal falls through to the retry
+    # instead of ending the script under set -e.
+    local attempt
+    for attempt in 1 2 3; do
+        nmcli radio wifi on || true
+        sleep 1
+        if [ "$(nmcli radio wifi)" = "enabled" ]; then
+            echo "Done."
+            return 0
+        fi
+        echo "Re-enable attempt $attempt did not take effect, retrying..." >&2
+        sleep 2
+    done
+    echo "Radio did not re-enable after 3 attempts -- it may still be off. Run: nmcli radio wifi on" >&2
+    return 1
+}
+
+fix_bluetooth() {
+    if ! command -v bluetoothctl > /dev/null 2>&1; then
+        echo "bluetoothctl not found (install the bluez package)." >&2
+        exit 1
+    fi
+    echo "Power-cycling Bluetooth..."
+    bluetoothctl power off
+    sleep 1
+    bluetoothctl power on
+    echo "Done."
+}
+
+case "${1:-}" in
+    --radio) fix_radio ;;
+    --bluetooth) fix_bluetooth ;;
+    "") fix_wifi ;;
+    *)
+        echo "Usage: fix-wifi [--radio | --bluetooth]" >&2
+        exit 2
+        ;;
+esac

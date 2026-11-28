@@ -17,7 +17,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 import setup_extract  # noqa: E402
 from test_mac_hide import xfce_key  # noqa: E402
 
-SOURCE = setup_extract.heredoc(r"^MAC_QUIT_SCRIPT=\$\(cat << 'MACQUIT'$", "MACQUIT")
+SOURCE = setup_extract.helper("mac-quit")
 QUIT = types.ModuleType("mac_quit")
 exec(compile(SOURCE, "mac-quit", "exec"), QUIT.__dict__)
 
@@ -273,10 +273,10 @@ class Script(unittest.TestCase):
         r = subprocess.run([sys.executable, "-c", SOURCE, "--all"], capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode, 2)
 
-    def test_installed_through_ensure_file(self):
+    def test_installed_through_install_helper(self):
         text = setup_extract.setup_text()
-        self.assertIn('ensure_file "$MAC_QUIT" "$MAC_QUIT_SCRIPT" ', text)
-        self.assertNotIn('tee "$MAC_QUIT"', text)
+        self.assertIn('MAC_QUIT="/usr/local/bin/mac-quit"', text)
+        self.assertIn('install_helper "$MAC_QUIT" ', text)
 
 
 class KeysReachTheHelper(unittest.TestCase):
