@@ -18,7 +18,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(__file__))
 import setup_extract  # noqa: E402
 
-SOURCE = setup_extract.heredoc(r"^sudo tee \"\$MAC_APP_KEYS\" > /dev/null << 'MACAPPKEYS'$", "MACAPPKEYS")
+SOURCE = setup_extract.helper("mac-app-keys")
 AK = types.ModuleType("mac_app_keys")
 exec(compile(SOURCE, "mac-app-keys", "exec"), AK.__dict__)
 

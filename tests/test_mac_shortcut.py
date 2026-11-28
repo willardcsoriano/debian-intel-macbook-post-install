@@ -17,7 +17,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(__file__))
 import setup_extract  # noqa: E402
 
-SOURCE = setup_extract.heredoc(r"^sudo tee \"\$MAC_SHORTCUT\" > /dev/null << 'MACSHORTCUT'$", "MACSHORTCUT")
+SOURCE = setup_extract.helper("mac-shortcut")
 MS = types.ModuleType("mac_shortcut")
 exec(compile(SOURCE, "mac-shortcut", "exec"), MS.__dict__)
 

@@ -19,8 +19,8 @@ import unittest
 sys.path.insert(0, os.path.dirname(__file__))
 import setup_extract  # noqa: E402
 
-QUIT_SOURCE = setup_extract.heredoc(r"^MAC_QUIT_SCRIPT=\$\(cat << 'MACQUIT'$", "MACQUIT")
-RELEASE_SOURCE = setup_extract.heredoc(r"^RELEASE_MODIFIERS_SCRIPT=\$\(cat << 'RELEASEMODS'$", "RELEASEMODS")
+QUIT_SOURCE = setup_extract.helper("mac-quit")
+RELEASE_SOURCE = setup_extract.helper("release-modifiers")
 QUIT = types.ModuleType("mac_quit")
 exec(compile(QUIT_SOURCE, "mac-quit", "exec"), QUIT.__dict__)
 WATCHED = ("Super_L", "Shift_L", "Control_L", "Alt_L")
@@ -252,8 +252,10 @@ class EscapeReachesIt(unittest.TestCase):
             elif section == "main":
                 self.assertNotEqual(line.split("=")[0].strip(), "escape")
 
-    def test_installed_through_ensure_file(self):
-        self.assertIn('ensure_file "$RELEASE_MODIFIERS" "$RELEASE_MODIFIERS_SCRIPT" ', setup_extract.setup_text())
+    def test_installed_through_install_helper(self):
+        text = setup_extract.setup_text()
+        self.assertIn('RELEASE_MODIFIERS="/usr/local/bin/release-modifiers"', text)
+        self.assertIn('install_helper "$RELEASE_MODIFIERS" ', text)
 
     def test_mac_quit_never_restores_modifiers(self):
         self.assertNotIn("--clearmodifiers", re.sub(r"(?m)^\s*#.*$", "", QUIT_SOURCE))

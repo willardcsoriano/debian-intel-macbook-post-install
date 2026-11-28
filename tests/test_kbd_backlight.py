@@ -17,7 +17,7 @@ import setup_extract  # noqa: E402
 
 
 def load_watcher():
-    source = setup_extract.heredoc(r"^    sudo tee \"\$KBD_WATCH\" > /dev/null << 'KBDWATCH'$", "KBDWATCH")
+    source = setup_extract.helper("kbd-backlight-follow-display")
     module = types.ModuleType("kbd_backlight_follow_display")
     exec(compile(source, "kbd-backlight-follow-display", "exec"), module.__dict__)
     return module

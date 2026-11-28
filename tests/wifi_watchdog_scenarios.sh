@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Scenario tests for wifi-watchdog's poll loop against a fake nmcli, busctl
-# and clock. WATCHDOG is the script to test: test_wifi_recovery.py extracts
-# it from setup.sh and runs this file.
+# and clock. WATCHDOG is the script to test: test_wifi_recovery.py points it
+# at files/usr/local/bin/wifi-watchdog and runs this file.
 #   WATCHDOG=/path/to/wifi-watchdog bash tests/wifi_watchdog_scenarios.sh
 set -uo pipefail
 : "${WATCHDOG:?set WATCHDOG to the wifi-watchdog script to test}"
