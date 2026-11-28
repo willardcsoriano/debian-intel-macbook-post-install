@@ -34,13 +34,16 @@ class FakeApp:
 
     PID = 500
 
-    def __init__(self, on_ctrl_q, on_close, windows=(1, 2), front=1, front_type=NORMAL, pid=PID):
+    def __init__(self, on_ctrl_q, on_close, windows=(1, 2), front=1, front_type=NORMAL, pid=PID,
+                 tray=True, others=()):
         self.on_ctrl_q, self.on_close = on_ctrl_q, on_close
         self.windows = {w: NORMAL for w in windows}
         self.windows[front] = front_type
-        self.front, self.pid = front, pid
+        # Windows of the same process with another class (a browser's web app)
+        self.other_windows = set(others)
+        self.front, self.pid, self.tray = front, pid, tray
         self.running, self.events, self.now = True, [], 0.0
-        self.terminated = []
+        self.terminated, self.focus_moves, self.can_type = [], False, True
 
     # the X adapter's interface
     def active_window(self):
@@ -52,15 +55,28 @@ class FakeApp:
     def owner_pid(self, wid):
         return self.pid
 
-    def windows_of(self, pid):
-        return [w for w, t in self.windows.items() if t in QUIT.SHOWN_TYPES] if self.running else []
+    def wm_class(self, wid):
+        return ("web-app", "Web-app") if wid in self.other_windows else ("app", "App")
 
-    def send_ctrl_q(self):
+    def windows_of(self, pid, app=None):
+        if not self.running:
+            return []
+        mine = [w for w, t in self.windows.items() if t in QUIT.SHOWN_TYPES]
+        return mine if app is not None else mine + sorted(self.other_windows)
+
+    def has_tray_icon(self, pid):
+        return self.running and self.tray
+
+    def send_ctrl_q(self, front):
+        assert front == self.front
+        if self.focus_moves or not self.can_type:
+            return False
         self.events.append("ctrl+q")
         if self.on_ctrl_q == "quit":
             self.running = False
         elif self.on_ctrl_q == "confirm":
             self.windows[99] = DIALOG
+        return True
 
     def close(self, wid):
         self.events.append(f"close {wid}")
@@ -121,9 +137,10 @@ class Escalation(unittest.TestCase):
         app = FakeApp("ignore", "tray")
         original = app.send_ctrl_q
 
-        def ctrl_q_and_a_notification():
-            original()
+        def ctrl_q_and_a_notification(front):
+            original(front)
             app.windows[97] = NOTIFICATION
+            return True
         app.send_ctrl_q = ctrl_q_and_a_notification
         self.assertEqual(app.run(), "terminated")
 
@@ -142,6 +159,37 @@ class Escalation(unittest.TestCase):
         app = FakeApp("ignore", "tray", pid=None)
         self.assertEqual(app.run(), "ctrl-q only")
         self.assertEqual((app.events, app.terminated), (["ctrl+q"], []))
+
+    def test_still_running_without_a_tray_icon_is_left_alone(self):
+        # Most likely still finishing a slow quit: never signal it.
+        app = FakeApp("ignore", "tray", tray=False)
+        self.assertEqual(app.run(), "left running")
+        self.assertEqual(app.terminated, [])
+
+    def test_another_app_in_the_same_process_is_untouched(self):
+        # Cmd+Q in a browser window closes the browser's windows, not the web
+        # app sharing its process, and the process keeps running for it.
+        app = FakeApp("ignore", "tray", others=(30,))
+        self.assertEqual(app.run(), "left running")
+        self.assertNotIn("close 30", app.events)
+        self.assertEqual(app.terminated, [])
+
+    def test_focus_moving_away_stops_everything(self):
+        app = FakeApp("ignore", "tray")
+        app.focus_moves = True
+        self.assertEqual(app.run(), "focus moved")
+        self.assertEqual((app.events, app.terminated), ([], []))
+
+    def test_no_way_to_type_ctrl_q_stops_everything(self):
+        app = FakeApp("ignore", "tray")
+        app.can_type = False
+        self.assertEqual(app.run(), "focus moved")
+        self.assertEqual(app.events, [])
+
+    def test_tray_app_gets_its_grace_first(self):
+        app = FakeApp("ignore", "tray")
+        app.run()
+        self.assertGreaterEqual(app.now, QUIT.CTRL_Q_WAIT + QUIT.TRAY_GRACE)
 
     def test_it_waits_before_escalating(self):
         app = FakeApp("ignore", "tray")
@@ -183,6 +231,41 @@ class RealProcesses(unittest.TestCase):
                      if d.isdigit() and int(d) > 1 and os.stat(f"/proc/{d}").st_uid != os.getuid())
         self.assertFalse(QUIT.terminate(other))
         self.assertTrue(QUIT.alive(other))
+
+
+class TrayIcons(unittest.TestCase):
+    def test_sni_services_from_busctl_json(self):
+        out = '{"type":"v","data":[{"type":"as","data":[":1.41/org/blueman/sni",":1.74/StatusNotifierItem",' \
+              '"org.kde.StatusNotifierItem-77-1"]}]}'
+        self.assertEqual(QUIT.sni_services(out), [":1.41", ":1.74", "org.kde.StatusNotifierItem-77-1"])
+
+    def test_no_watcher_or_garbage_means_no_icons(self):
+        for out in ("", "not json", '{"type":"v","data":[]}', '{"data":[{"data":[1, null, ""]}]}'):
+            with self.subTest(out=out):
+                self.assertEqual(QUIT.sni_services(out), [])
+
+
+class SingleRun(unittest.TestCase):
+    def test_a_second_run_while_one_is_going_does_nothing(self):
+        import tempfile
+        d = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(d, ignore_errors=True))
+        saved = os.environ.get("XDG_RUNTIME_DIR")
+        os.environ["XDG_RUNTIME_DIR"] = d
+        try:
+            first = QUIT.single_run()
+            self.assertIsNotNone(first)
+            # flock is per open file: a second open, as a second run does, fails
+            self.assertIsNone(QUIT.single_run())
+            first.close()
+            again = QUIT.single_run()
+            self.assertIsNotNone(again)
+            again.close()
+        finally:
+            if saved is None:
+                os.environ.pop("XDG_RUNTIME_DIR")
+            else:
+                os.environ["XDG_RUNTIME_DIR"] = saved
 
 
 class Script(unittest.TestCase):
