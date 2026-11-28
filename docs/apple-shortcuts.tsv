@@ -14,7 +14,7 @@ Common	Command-M	Minimize the front window	mapped	+cmd.m	XFCE's minimize (Alt+F9
 Common	Option-Command-M	Minimize all windows of the front app	mapped	+cmd+option.m	mac-hide
 Common	Command-O	Open	native	-cmd.o	Ctrl+O
 Common	Command-P	Print	native	-cmd.p	Ctrl+P
-Common	Command-Q	Quit the app	native	-cmd.q +xfce4-terminal:cmd.q	Ctrl+Q quits most Linux apps; terminals: Ctrl+Shift+Q
+Common	Command-Q	Quit the app	mapped	+cmd.q +xfce4-terminal:cmd.q	mac-quit sends Ctrl+Q, then closes the windows of an app that ignores it and asks a tray app to exit; terminals: Ctrl+Shift+Q
 Common	Command-S	Save	native	-cmd.s	Ctrl+S
 Common	Command-T	New tab	native	-cmd.t +xfce4-terminal:cmd.t	Ctrl+T; terminals: Ctrl+Shift+T
 Common	Command-W	Close the window (tab)	native	-cmd.w +xfce4-terminal:cmd.w	Ctrl+W closes the tab, or the window when it has one
