@@ -668,7 +668,7 @@ the config setup.sh writes, so a row can't claim a key that isn't bound.
 
 | Key | Action |
 |-----|--------|
-| Cmd+C / V / X / Z / S / F / W / Q … | Copy, paste, … (any Ctrl+key shortcut works as Cmd+key) |
+| Cmd+C / V / X / Z / S / F / W … | Copy, paste, … (any Ctrl+key shortcut works as Cmd+key) |
 | Cmd+Space / F4 | App finder (like Spotlight / Launchpad) |
 | Cmd+Tab / Cmd+Shift+Tab | Next / previous tab (not the macOS key: see above) |
 | Option+Tab | Switch apps, hold Option and tap Tab (not the macOS key: see above) |
@@ -676,6 +676,7 @@ the config setup.sh writes, so a row can't claim a key that isn't bound.
 | Cmd+Shift+[ / ] | Previous / next tab |
 | Cmd+Option+Left / Right | Previous / next tab |
 | Cmd+[ / ] | Back / forward (browsers, Files) |
+| Cmd+Q | Quit the front app. An app with no Ctrl+Q has its windows closed (it can still ask to save), and one that only hides in the tray is asked to exit |
 | Cmd+H | Hide the front app (minimizes all its windows on this desktop) |
 | Cmd+Option+H | Hide every other app |
 | Cmd+M / Cmd+Option+M | Minimize the window / all windows of the front app |
