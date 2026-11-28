@@ -25,6 +25,35 @@ for arg in "$@"; do
 done
 
 # ─────────────────────────────────────────────
+# SOURCE FILES
+# ─────────────────────────────────────────────
+# The helper programs this script installs live next to it in files/, each
+# at the path it is installed to (files/usr/local/bin/mac-quit becomes
+# /usr/local/bin/mac-quit). Run as `bash <(curl …/setup.sh)`, the script
+# arrives alone: download the same release and run its setup.sh instead.
+# release-please keeps SETUP_VERSION at the release this file belongs to.
+SETUP_VERSION="v1.17.0" # x-release-please-version
+SETUP_REPO="willardcsoriano/debian-intel-macbook-post-install"
+# Found through the script's own path, symlinks followed. Run from a pipe it
+# has none (bash <(curl …) reads /dev/fd/N; curl | bash has no path at all).
+SETUP_SELF=$(readlink -f "${BASH_SOURCE[0]:-}" 2>/dev/null) || SETUP_SELF=""
+SETUP_FILES="${SETUP_SELF%/*}/files"
+if [ -z "$SETUP_SELF" ] || [ ! -f "$SETUP_SELF" ] || [ ! -d "$SETUP_FILES" ]; then
+    SETUP_SRC=$(mktemp -d) || { echo "Could not create a temporary directory." >&2; exit 1; }
+    echo "Downloading debian-intel-macbook-post-install $SETUP_VERSION..."
+    if ! curl -fsSL "https://github.com/$SETUP_REPO/archive/refs/tags/$SETUP_VERSION.tar.gz" \
+            | tar -xz -C "$SETUP_SRC" --strip-components=1; then
+        echo "Could not download $SETUP_VERSION from GitHub. Check the connection and run it again." >&2
+        exit 1
+    fi
+    if [ ! -f "$SETUP_SRC/setup.sh" ] || [ ! -d "$SETUP_SRC/files" ]; then
+        echo "The $SETUP_VERSION download has no setup.sh and files/ to run." >&2
+        exit 1
+    fi
+    exec bash "$SETUP_SRC/setup.sh" "$@"
+fi
+
+# ─────────────────────────────────────────────
 # COLORS
 # ─────────────────────────────────────────────
 RED='\033[0;31m'
@@ -123,6 +152,27 @@ ensure_file() {
     print_fail "$label"
     FAILED+=("$label")
     return 2
+}
+
+# Install the helper program at PATH from its copy in files/ (see SOURCE
+# FILES), executable. Returns as ensure_file does: 0 written, 1 already
+# matched, 2 failed, so a caller restarts what runs it only after a change.
+install_helper() {
+    local path=$1 label=$2 content rc
+    if ! content=$(cat "$SETUP_FILES$path" 2>/dev/null) || [ -z "$content" ]; then
+        print_fail "$label (missing from $SETUP_FILES)"
+        FAILED+=("$label")
+        return 2
+    fi
+    ensure_file "$path" "$content" "$label"
+    rc=$?
+    [ $rc -eq 2 ] && return 2
+    if [ "$(sudo stat -c %a "$path" 2>/dev/null)" != 755 ] && ! sudo chmod 755 "$path"; then
+        print_fail "$label (not executable)"
+        FAILED+=("$label")
+        return 2
+    fi
+    return $rc
 }
 
 # Run SCRIPT ("pre" before sleep, "post" after wake) on every sleep. systemd's
@@ -725,8 +775,10 @@ fi
 #   read, nothing is skipped or deleted.
 SNAP_COMMENT="Before debian-intel-macbook-post-install setup.sh"
 SNAP_DIR="/timeshift/snapshots"
-SCRIPT_SUM=""
-[ -f "$0" ] && SCRIPT_SUM=$(sha256sum "$0" | cut -c1-12)
+# The version is setup.sh together with the helpers in files/ (see SOURCE
+# FILES): a change to either is a new version.
+SCRIPT_SUM=$({ sha256sum < "$SETUP_SELF"; (cd "$SETUP_FILES" && find . -type f -print0 | sort -z | xargs -0 sha256sum); } \
+    2>/dev/null | sha256sum | cut -c1-12)
 
 # This script's snapshots, oldest first (their names are timestamps).
 script_snapshots() {
@@ -1175,288 +1227,6 @@ ensure_file /etc/polkit-1/rules.d/50-networkmanager-inactive-session.rules "$NM_
 FIX_WIFI_BIN="/usr/local/bin/fix-wifi"
 WIFI_WATCHDOG_BIN="/usr/local/bin/wifi-watchdog"
 WIFI_WATCHDOG_UNIT="/etc/systemd/user/wifi-watchdog.service"
-FIX_WIFI_CONTENT=$(cat << 'FIXWIFI'
-#!/usr/bin/env bash
-# Managed by debian-intel-macbook-post-install -- re-running setup.sh rewrites it.
-set -euo pipefail
-
-# Wifi and Bluetooth recovery without a reboot. When wifi goes flaky,
-# NetworkManager and wpa_supplicant rarely crash: they keep reconnecting, to
-# the wrong thing, over and over. A reboot only helps because it forces one
-# fresh association; these force the same thing directly. Which one to use
-# is in the README, "When Something Goes Wrong".
-#
-#   fix-wifi              Disconnect and reconnect the wifi device. For wifi
-#                         that is connected but flaky: repeated drops, or
-#                         stuck roaming between access points of one network.
-#   fix-wifi --radio      Power-cycle the wifi radio (nmcli radio wifi off/on).
-#                         For when the driver itself refuses to associate:
-#                         wpa_supplicant logs "Association request to the
-#                         driver failed" against every network, which a
-#                         reconnect cannot reach. wifi-watchdog runs this
-#                         automatically.
-#   fix-wifi --bluetooth  Power-cycle Bluetooth. For a phone tether (Bluetooth
-#                         NAP) that fails with "Input/output error".
-
-fix_wifi() {
-    local dev
-    dev="$(nmcli -t -f DEVICE,TYPE device status | awk -F: '$2=="wifi"{print $1; exit}')"
-    if [ -z "$dev" ]; then
-        echo "No wifi device found." >&2
-        exit 1
-    fi
-    echo "Reconnecting $dev..."
-    nmcli device disconnect "$dev" || true
-    nmcli device connect "$dev"
-    echo "Done."
-}
-
-fix_radio() {
-    echo "Power-cycling wifi radio..."
-    nmcli radio wifi off || true
-    sleep 2
-
-    # Turning the radio back on can be refused (polkit refuses it while the
-    # session is inactive, for one), which would leave wifi off with no sign
-    # of why. So check that it took, retry, and fail loudly if it never does.
-    # Every nmcli call is guarded so a refusal falls through to the retry
-    # instead of ending the script under set -e.
-    local attempt
-    for attempt in 1 2 3; do
-        nmcli radio wifi on || true
-        sleep 1
-        if [ "$(nmcli radio wifi)" = "enabled" ]; then
-            echo "Done."
-            return 0
-        fi
-        echo "Re-enable attempt $attempt did not take effect, retrying..." >&2
-        sleep 2
-    done
-    echo "Radio did not re-enable after 3 attempts -- it may still be off. Run: nmcli radio wifi on" >&2
-    return 1
-}
-
-fix_bluetooth() {
-    if ! command -v bluetoothctl > /dev/null 2>&1; then
-        echo "bluetoothctl not found (install the bluez package)." >&2
-        exit 1
-    fi
-    echo "Power-cycling Bluetooth..."
-    bluetoothctl power off
-    sleep 1
-    bluetoothctl power on
-    echo "Done."
-}
-
-case "${1:-}" in
-    --radio) fix_radio ;;
-    --bluetooth) fix_bluetooth ;;
-    "") fix_wifi ;;
-    *)
-        echo "Usage: fix-wifi [--radio | --bluetooth]" >&2
-        exit 2
-        ;;
-esac
-FIXWIFI
-)
-WIFI_WATCHDOG_CONTENT=$(cat << 'WIFIWATCHDOG'
-#!/usr/bin/env bash
-# Managed by debian-intel-macbook-post-install -- re-running setup.sh rewrites it.
-set -uo pipefail
-
-# Wifi driver-lockup watchdog, run by the wifi-watchdog systemd user service.
-#
-# The Broadcom wl driver can wedge so that it refuses every association:
-# wpa_supplicant logs "Association request to the driver failed" on every
-# attempt, against every network. NetworkManager keeps retrying, but a
-# reconnect works one layer above the fault and never clears it; before this
-# watchdog, only a reboot did. Power-cycling the radio (fix-wifi --radio)
-# does clear it.
-#
-# So: while NetworkManager is trying to connect and keeps failing for about
-# a minute, run fix-wifi --radio. A device sitting idle and disconnected is
-# not a lockup (no saved network in range, or wifi unused next to a cable),
-# so idle time is never counted. No sudo: toggling the radio is a normal
-# NetworkManager permission for the user at the active session, and is
-# refused while the screen is locked; then the reset waits for the unlock
-# (see radio_toggle_authorized).
-#
-# It never escalates past the radio reset (no driver reload, no reboot). If
-# the reset does not help it notifies, waits out the cooldown and tries once
-# more, so a network that is simply broken is not fought in a tight loop.
-# Its log: journalctl --user -u wifi-watchdog
-
-POLL_INTERVAL_SECONDS=10
-FAILURE_THRESHOLD=6      # failing polls (~60s of trying) before acting
-COOLDOWN_SECONDS=300     # minimum gap between radio resets
-WAKE_GAP_SECONDS=30      # a gap this long between polls means the loop was frozen by a sleep
-
-wifi_device() {
-    nmcli -t -f DEVICE,TYPE device status 2>/dev/null \
-        | awk -F: '$2=="wifi"{print $1; exit}'
-}
-
-# NetworkManager's device state number: 100 is connected, 40-90 are the
-# steps of a connection attempt, 120 is a failed one, and 10-30 and 110 are
-# idle (unmanaged, unavailable, disconnected, deactivating).
-device_state() {
-    nmcli -t -f GENERAL.STATE device show "$1" 2>/dev/null | cut -d: -f2 | cut -d' ' -f1
-}
-
-radio_enabled() {
-    [ "$(nmcli radio wifi 2>/dev/null)" = "enabled" ]
-}
-
-# NetworkManager's own answer to "may this session toggle the radio now?".
-# enable-disable-wifi is allowed for the active session only, so it reads
-# "no" while the screen is locked (setup.sh also refuses NetworkManager
-# changes from inactive sessions outright). Asking first means a reset is
-# never started that polkit would refuse halfway, after "off" and before
-# "on", leaving the radio off. "auth" counts as no too: a background service
-# has nobody to answer a password prompt.
-radio_toggle_authorized() {
-    nmcli -t -f PERMISSION,VALUE general permissions 2>/dev/null \
-        | grep -qx 'org.freedesktop.NetworkManager.enable-disable-wifi:yes'
-}
-
-# True while the system is going to sleep or is asleep: logind has announced
-# a suspend (PreparingForSleep), or NetworkManager has put itself to sleep
-# for one. NetworkManager takes wifi down on purpose before every sleep, so
-# that is not a lockup, and toggling the radio mid-suspend only adds noise.
-# A suspend that keeps failing and retrying takes NetworkManager to sleep and
-# back every minute or two; without this the watchdog reset the radio inside
-# that loop. A failed query reads as "not sleeping", so a broken bus cannot
-# switch the watchdog off for good.
-system_sleeping() {
-    [ "$(nmcli -t -f STATE general 2>/dev/null)" = "asleep" ] && return 0
-    [ "$(busctl get-property org.freedesktop.login1 /org/freedesktop/login1 \
-        org.freedesktop.login1.Manager PreparingForSleep 2>/dev/null)" = "b true" ]
-}
-
-now_seconds() { date +%s; }
-
-# setup.sh installs both scripts in /usr/local/bin, which is on the systemd
-# user manager's PATH. Looking next to this script first keeps a copy
-# installed elsewhere (~/.local/bin, say, which that PATH lacks) paired with
-# its own fix-wifi.
-find_fix_wifi() {
-    local sibling
-    sibling="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/fix-wifi"
-    if [ -x "$sibling" ]; then
-        printf '%s\n' "$sibling"
-    else
-        command -v fix-wifi
-    fi
-}
-
-notify() {
-    if command -v notify-send > /dev/null 2>&1; then
-        notify-send -u normal "Wifi auto-recovery" "$1" || true
-    fi
-}
-
-fail_count=0
-idle_count=0
-last_trigger=0
-last_poll=0
-deferred=false
-
-start_over() {
-    fail_count=0
-    idle_count=0
-    deferred=false
-}
-
-poll_once() {
-    local dev state now stuck_for fix_wifi
-
-    # A sleep freezes this loop, so a long gap since the last poll means the
-    # system has just woken. Wifi being down across the sleep says nothing
-    # about the driver: start counting again from this poll.
-    now=$(now_seconds)
-    if [ "$last_poll" -gt 0 ] && [ $((now - last_poll)) -gt "$WAKE_GAP_SECONDS" ]; then
-        start_over
-    fi
-    last_poll=$now
-
-    if system_sleeping; then
-        start_over
-        return 0
-    fi
-
-    dev="$(wifi_device)"
-    if [ -z "$dev" ] || ! radio_enabled; then
-        start_over
-        return 0
-    fi
-
-    state="$(device_state "$dev")"
-    case "$state" in
-        100)
-            start_over
-            return 0
-            ;;
-        40 | 50 | 60 | 70 | 80 | 90 | 120)
-            fail_count=$((fail_count + 1))
-            idle_count=0
-            ;;
-        *)
-            # Idle. A moment of it between two failed attempts is normal, so
-            # it doesn't clear the count; a minute of it means NetworkManager
-            # has stopped trying, and the count starts again.
-            idle_count=$((idle_count + 1))
-            if [ "$idle_count" -ge "$FAILURE_THRESHOLD" ]; then
-                start_over
-            fi
-            return 0
-            ;;
-    esac
-
-    if [ "$fail_count" -lt "$FAILURE_THRESHOLD" ] || [ $((now - last_trigger)) -lt "$COOLDOWN_SECONDS" ]; then
-        return 0
-    fi
-    stuck_for=$((fail_count * POLL_INTERVAL_SECONDS))
-
-    # Keep fail_count while deferred, so the reset runs on the first poll
-    # after the session becomes active again if wifi is still failing.
-    if ! radio_toggle_authorized; then
-        if ! $deferred; then
-            echo "wifi-watchdog: $dev failing to connect for ~${stuck_for}s, but this session may not toggle the radio right now (screen locked?) -- deferring the reset"
-            deferred=true
-        fi
-        return 0
-    fi
-    deferred=false
-    last_trigger=$now
-    fail_count=0
-
-    fix_wifi="${FIX_WIFI:-$(find_fix_wifi)}"
-    if [ -z "$fix_wifi" ]; then
-        echo "wifi-watchdog: $dev failing to connect for ~${stuck_for}s, but fix-wifi is not installed next to wifi-watchdog or on PATH" >&2
-        notify "$dev looked wedged for ~${stuck_for}s -- fix-wifi is missing, re-run setup.sh."
-        return 0
-    fi
-
-    echo "wifi-watchdog: $dev failing to connect for ~${stuck_for}s, running radio reset..."
-    if "$fix_wifi" --radio; then
-        notify "$dev looked wedged for ~${stuck_for}s -- ran a radio reset (nmcli radio wifi off/on)."
-    else
-        notify "$dev looked wedged for ~${stuck_for}s -- radio reset FAILED, wifi may still be off. Run: nmcli radio wifi on"
-    fi
-}
-
-main() {
-    while true; do
-        sleep "$POLL_INTERVAL_SECONDS"
-        poll_once
-    done
-}
-
-if [ "${BASH_SOURCE[0]}" = "$0" ]; then
-    main
-fi
-WIFIWATCHDOG
-)
 WIFI_WATCHDOG_UNIT_CONTENT=$(cat << 'WIFIWATCHDOGUNIT'
 # Managed by debian-intel-macbook-post-install -- re-running setup.sh rewrites it.
 [Unit]
@@ -1477,10 +1247,9 @@ WantedBy=default.target
 WIFIWATCHDOGUNIT
 )
 wifi_tools_changed=false
-ensure_file "$FIX_WIFI_BIN" "$FIX_WIFI_CONTENT" "fix-wifi installed" && wifi_tools_changed=true
-ensure_file "$WIFI_WATCHDOG_BIN" "$WIFI_WATCHDOG_CONTENT" "wifi-watchdog installed" && wifi_tools_changed=true
+install_helper "$FIX_WIFI_BIN" "fix-wifi installed" && wifi_tools_changed=true
+install_helper "$WIFI_WATCHDOG_BIN" "wifi-watchdog installed" && wifi_tools_changed=true
 ensure_file "$WIFI_WATCHDOG_UNIT" "$WIFI_WATCHDOG_UNIT_CONTENT" "wifi-watchdog user service installed" && wifi_tools_changed=true
-sudo chmod 755 "$FIX_WIFI_BIN" "$WIFI_WATCHDOG_BIN" 2>>"$LOG_FILE" || true
 if sudo systemctl --global enable wifi-watchdog.service >>"$LOG_FILE" 2>&1; then
     print_ok "wifi-watchdog starts at every login"
 else
@@ -1775,98 +1544,7 @@ xfconf_set -c xfce4-keyboard-shortcuts -p '/commands/custom/<Super>3' -s "sh -c 
 install_pkg "xdotool" "xdotool (minimizes windows for Cmd+H)" || true
 install_pkg "x11-utils" "xprop (reads the window list for Cmd+H)" || true
 MAC_HIDE="/usr/local/bin/mac-hide"
-sudo tee "$MAC_HIDE" > /dev/null << 'MACHIDE'
-#!/usr/bin/python3
-# Managed by debian-intel-macbook-post-install -- re-running setup.sh rewrites it.
-"""Hide windows the way macOS does.
-
-    mac-hide app       Cmd+H: minimize every window of the front app
-    mac-hide others    Cmd+Option+H: minimize every window of the other apps
-    add --dry-run      print the window ids instead of minimizing them
-
-Only normal windows on the front window's desktop (or on all desktops) count.
-"""
-import re
-import subprocess
-import sys
-
-ALL_DESKTOPS = 0xFFFFFFFF
-
-
-def window_ids(xprop_output):
-    """Ids in an xprop WINDOW property, e.g. '..._NET_CLIENT_LIST(WINDOW): window id # 0x1, 0x2'."""
-    _, _, ids = xprop_output.partition("#")
-    return [int(x, 16) for x in re.findall(r"0x[0-9a-fA-F]+", ids)]
-
-
-def window_info(window_id, xprop_output):
-    props = {}
-    for line in xprop_output.splitlines():
-        name, sep, value = line.partition(" = ")
-        if sep:
-            props[name.split("(")[0]] = value.strip()
-    classes = re.findall(r'"((?:[^"\\]|\\.)*)"', props.get("WM_CLASS", ""))
-    desktop = props.get("_NET_WM_DESKTOP")
-    return {
-        "id": window_id,
-        # EWMH: a managed window without a type is a normal window
-        "normal": "_NET_WM_WINDOW_TYPE" not in props
-                  or "_NET_WM_WINDOW_TYPE_NORMAL" in props["_NET_WM_WINDOW_TYPE"],
-        "hidden": "_NET_WM_STATE_HIDDEN" in props.get("_NET_WM_STATE", ""),
-        "desktop": int(desktop) if desktop and desktop.isdigit() else None,
-        "wm_class": tuple(classes) or None,
-    }
-
-
-def to_hide(windows, active, mode):
-    """Ids to minimize. Nothing when the front window is not a normal window
-    (the desktop or a panel has focus)."""
-    front = next((w for w in windows if w["id"] == active), None)
-    if front is None or not front["normal"]:
-        return []
-    chosen = []
-    for w in windows:
-        if not w["normal"] or w["hidden"]:
-            continue
-        if w["desktop"] not in (front["desktop"], ALL_DESKTOPS):
-            continue
-        same_app = w["id"] == active or (front["wm_class"] is not None
-                                         and w["wm_class"] == front["wm_class"])
-        if same_app == (mode == "app"):
-            chosen.append(w["id"])
-    return chosen
-
-
-def xprop(*args):
-    return subprocess.run(["xprop", *args], capture_output=True, text=True, check=True).stdout
-
-
-def main(argv):
-    args = [a for a in argv[1:] if a != "--dry-run"]
-    if len(args) != 1 or args[0] not in ("app", "others"):
-        print(__doc__, file=sys.stderr)
-        return 2
-    active = (window_ids(xprop("-root", "_NET_ACTIVE_WINDOW")) or [0])[0]
-    windows = []
-    for wid in window_ids(xprop("-root", "_NET_CLIENT_LIST")):
-        try:
-            out = xprop("-id", hex(wid), "_NET_WM_WINDOW_TYPE", "_NET_WM_DESKTOP",
-                        "WM_CLASS", "_NET_WM_STATE")
-        except subprocess.CalledProcessError:
-            continue  # closed since the list was read
-        windows.append(window_info(wid, out))
-    for wid in to_hide(windows, active, args[0]):
-        if "--dry-run" in argv:
-            print(hex(wid))
-        else:
-            subprocess.run(["xdotool", "windowminimize", str(wid)], check=False)
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main(sys.argv))
-MACHIDE
-sudo chmod 755 "$MAC_HIDE"
+install_helper "$MAC_HIDE" "Cmd+H hides the app (mac-hide)" || true
 xfconf_set -c xfce4-keyboard-shortcuts -p '/commands/custom/<Super><Shift>h' -s "$MAC_HIDE app" --create -t string
 xfconf_set -c xfce4-keyboard-shortcuts -p '/commands/custom/<Super><Alt>h' -s "$MAC_HIDE others" --create -t string
 
@@ -1882,152 +1560,7 @@ install_pkg "unicode-data" "Unicode emoji list (for the emoji picker)" || true
 install_pkg "python3-xlib" "python3-xlib (Invert colors)" || true
 install_pkg "xclip" "xclip (copies the picked emoji)" || true
 MAC_SHORTCUT="/usr/local/bin/mac-shortcut"
-sudo tee "$MAC_SHORTCUT" > /dev/null << 'MACSHORTCUT'
-#!/usr/bin/python3
-# Managed by debian-intel-macbook-post-install -- re-running setup.sh rewrites it.
-"""macOS keys that need more than one command.
-
-    mac-shortcut emoji          Ctrl+Cmd+Space / Fn+E: pick an emoji, type it
-                                and copy it to the clipboard
-    mac-shortcut toggle-dock    Option+Cmd+D / Fn+A: Dock auto-hide on or off
-    mac-shortcut volume STEP    Option+Shift+volume keys: change the volume by
-                                STEP percent (e.g. -1), between 0 and 100
-    mac-shortcut invert         Ctrl+Option+Cmd+8: invert the screen's colours;
-                                again restores them
-"""
-import os
-import re
-import subprocess
-import sys
-
-EMOJI_TEST = "/usr/share/unicode/emoji/emoji-test.txt"
-PLANK = "net.launchpad.plank"
-DOCK_SCHEMA = "net.launchpad.plank.dock.settings:/net/launchpad/plank/docks/{}/"
-DOCK_DEFAULT_MODE = "'intelligent'"
-
-
-def emoji_entries(text):
-    """'😀 grinning face' for each fully-qualified emoji in emoji-test.txt."""
-    entries = []
-    for line in text.splitlines():
-        code, _, rest = line.partition("#")
-        if "; fully-qualified" not in code:
-            continue
-        parts = rest.strip().split(" ", 2)  # emoji, Unicode version, name
-        if len(parts) == 3:
-            entries.append(f"{parts[0]} {parts[2]}")
-    return entries
-
-
-def next_dock_mode(current, saved):
-    """(mode to set, mode to remember). Auto-hide on remembers the mode it
-    replaces; off restores it."""
-    if current == "'auto'":
-        return saved or DOCK_DEFAULT_MODE, None
-    return "'auto'", current
-
-
-def new_volume(pactl_output, step):
-    """The default sink's volume after a step, from `pactl get-sink-volume`."""
-    m = re.search(r"(\d+)%", pactl_output)
-    if not m:
-        raise ValueError("no volume in pactl output")
-    return max(0, min(100, int(m.group(1)) + step))
-
-
-def inverted(ramp):
-    """A gamma ramp with its colours inverted: the same curve, read from the
-    top. Reversing twice gives the ramp back, so the key toggles, and any
-    calibration already in the ramp survives the round trip."""
-    return list(reversed(ramp))
-
-
-def run(*cmd, **kw):
-    return subprocess.run(cmd, capture_output=True, text=True, check=True, **kw).stdout
-
-
-def emoji():
-    with open(EMOJI_TEST, encoding="utf-8") as f:
-        entries = emoji_entries(f.read())
-    picked = subprocess.run(["rofi", "-dmenu", "-i", "-p", "Emoji"], input="\n".join(entries),
-                            capture_output=True, text=True)
-    if picked.returncode != 0 or not picked.stdout.strip():
-        return 0  # closed without choosing
-    char = picked.stdout.split(" ", 1)[0].strip()
-    subprocess.run(["xclip", "-selection", "clipboard"], input=char, text=True, check=False)
-    subprocess.run(["xdotool", "type", "--clearmodifiers", "--", char], check=False)
-    return 0
-
-
-def toggle_dock():
-    docks = re.findall(r"'([^']+)'", run("gsettings", "get", PLANK, "enabled-docks"))
-    if not docks:
-        return 1
-    schema = DOCK_SCHEMA.format(docks[0])
-    state = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"),
-                         "mac-shortcut-dock-mode")
-    try:
-        with open(state) as f:
-            saved = f.read().strip() or None
-    except OSError:
-        saved = None
-    mode, remember = next_dock_mode(run("gsettings", "get", schema, "hide-mode").strip(), saved)
-    run("gsettings", "set", schema, "hide-mode", mode)
-    if remember:
-        os.makedirs(os.path.dirname(state), exist_ok=True)
-        with open(state, "w") as f:
-            f.write(remember + "\n")
-    return 0
-
-
-def volume(step):
-    level = new_volume(run("pactl", "get-sink-volume", "@DEFAULT_SINK@"), step)
-    run("pactl", "set-sink-volume", "@DEFAULT_SINK@", f"{level}%")
-    return 0
-
-
-def invert():
-    """Invert every lit display's gamma ramp through RandR. Exit 1 when no
-    display took it, so a silent no-op cannot pass for success."""
-    from Xlib import display
-    from Xlib.ext import randr
-    disp = display.Display()
-    root = disp.screen().root
-    resources = randr.get_screen_resources(root)
-    done = 0
-    for crtc in resources.crtcs:
-        if not randr.get_crtc_info(root, crtc, resources.config_timestamp).outputs:
-            continue  # not driving a display
-        gamma = randr.get_crtc_gamma(root, crtc)
-        if not gamma.red:
-            continue  # no ramp to change
-        randr.set_crtc_gamma(root, crtc, len(gamma.red),
-                             inverted(gamma.red), inverted(gamma.green), inverted(gamma.blue))
-        done += 1
-    disp.sync()
-    if not done:
-        print("mac-shortcut: no display has a gamma ramp to invert", file=sys.stderr)
-        return 1
-    return 0
-
-
-def main(argv):
-    if argv[1:] == ["emoji"]:
-        return emoji()
-    if argv[1:] == ["toggle-dock"]:
-        return toggle_dock()
-    if argv[1:] == ["invert"]:
-        return invert()
-    if len(argv) == 3 and argv[1] == "volume" and re.fullmatch(r"[+-]?\d+", argv[2]):
-        return volume(int(argv[2]))
-    print(__doc__, file=sys.stderr)
-    return 2
-
-
-if __name__ == "__main__":
-    sys.exit(main(sys.argv))
-MACSHORTCUT
-sudo chmod 755 "$MAC_SHORTCUT"
+install_helper "$MAC_SHORTCUT" "Mac keys that run a command (mac-shortcut)" || true
 while IFS='|' read -r combo command; do
     xfconf_set -c xfce4-keyboard-shortcuts -p "/commands/custom/$combo" -s "$command" --create -t string
 done << SHORTCUTS
@@ -2052,297 +1585,7 @@ SHORTCUTS
 # Super+Shift+Q, and XFCE runs mac-quit, which asks for Ctrl+Q first and, only
 # if the app ignores it, closes its windows and then asks a tray app to exit.
 MAC_QUIT="/usr/local/bin/mac-quit"
-MAC_QUIT_SCRIPT=$(cat << 'MACQUIT'
-#!/usr/bin/python3
-# Managed by debian-intel-macbook-post-install -- re-running setup.sh rewrites it.
-"""Cmd+Q: quit the front app, as macOS does.
-
-    mac-quit             quit the app that owns the front window
-    mac-quit --dry-run   print which process that is, change nothing
-
-Linux apps quit on Ctrl+Q, so that is asked first. An app that ignores it has
-its windows closed the normal way, so it can still ask to save. If it is then
-still running with no window left and an icon in the system tray, it went to
-the tray instead of quitting, and it is asked to exit with SIGTERM. Never a
-force-kill, and it stops as soon as the app shows anything new, such as a save
-prompt: the user answers that. An app still running without a tray icon may
-just be slow to finish quitting, and is left alone.
-
-The process comes from the X server (X-Resource), not from the window's own
-_NET_WM_PID, which a sandboxed app sets to a number from its own namespace.
-"""
-import fcntl
-import json
-import os
-import signal
-import subprocess
-import sys
-import time
-
-CTRL_Q_WAIT = 1.5   # seconds the app has to react to Ctrl+Q
-KEYS_UP_WAIT = 1.0  # seconds for the shortcut's own modifiers to come up
-CLOSE_WAIT = 5.0    # seconds to close its windows (it may ask first)
-TRAY_GRACE = 2.0    # windowless this long, still running, with a tray icon
-POLL = 0.1
-# Windows that belong to the app as the user sees it. A notification or a
-# tooltip appearing is not the app answering Ctrl+Q.
-SHOWN_TYPES = {None, "_NET_WM_WINDOW_TYPE_NORMAL", "_NET_WM_WINDOW_TYPE_DIALOG"}
-
-
-def quit_front_app(x, clock=time.monotonic, sleep=time.sleep):
-    """Quit the app owning the front window. Returns what happened."""
-    front = x.active_window()
-    if front is None or x.window_type(front) not in SHOWN_TYPES:
-        return "nothing"  # the desktop or a panel is in front
-    pid = x.owner_pid(front)
-    if pid is None:
-        x.send_ctrl_q(front)   # remote or unknown owner: can't follow it further
-        return "ctrl-q only"
-    # The app is the process and its window class: a browser's web apps
-    # share its process but have a class of their own.
-    app = x.wm_class(front)
-    before = set(x.windows_of(pid, app))
-    if not x.send_ctrl_q(front):
-        return "focus moved"   # or Ctrl+Q can't be typed: do nothing more
-    deadline = clock() + CTRL_Q_WAIT
-    while clock() < deadline:
-        sleep(POLL)
-        if not x.alive(pid):
-            return "quit"
-        if set(x.windows_of(pid, app)) != before:
-            return "app answered"   # quitting, or asking something
-    for window in before:
-        x.close(window)
-    deadline, empty_since = clock() + CLOSE_WAIT, None
-    while clock() < deadline:
-        sleep(POLL)
-        if not x.alive(pid):
-            return "closed"
-        if x.windows_of(pid, app):
-            empty_since = None
-            continue
-        empty_since = clock() if empty_since is None else empty_since
-        if clock() - empty_since < TRAY_GRACE:
-            continue
-        # Its windows are gone. With another window of the same process still
-        # open (another app sharing it), or no tray icon, there is nothing
-        # left to quit, or it is still finishing: leave it.
-        if x.windows_of(pid) or not x.has_tray_icon(pid):
-            return "left running"
-        return "terminated" if terminate(pid) else "left running"
-    return "left open"   # a window stayed: the app is asking the user
-
-
-def alive(pid):
-    """Running and not a zombie."""
-    try:
-        with open(f"/proc/{pid}/stat") as f:
-            state = f.read().rpartition(")")[2].split()[0]
-    except (OSError, IndexError):
-        return False
-    return state not in ("Z", "X")
-
-
-def terminate(pid):
-    """SIGTERM, only to a process of this user, never this one or init."""
-    try:
-        if pid <= 1 or pid == os.getpid() or os.stat(f"/proc/{pid}").st_uid != os.getuid():
-            return False
-        os.kill(pid, signal.SIGTERM)
-    except OSError:
-        return False
-    return True
-
-
-def sni_services(busctl_json):
-    """Bus names in busctl's JSON for StatusNotifierWatcher's
-    RegisteredStatusNotifierItems: each item is "name/object/path" or a name."""
-    try:
-        items = json.loads(busctl_json)["data"][0]["data"]
-    except (ValueError, KeyError, IndexError, TypeError):
-        return []
-    return [item.split("/", 1)[0] for item in items if isinstance(item, str) and item]
-
-
-def busctl(*args):
-    try:
-        r = subprocess.run(["busctl", "--user", "--json=short", "call", *args],
-                           capture_output=True, text=True, timeout=5)
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    return r.stdout if r.returncode == 0 else None
-
-
-def sni_pids():
-    """Processes with a StatusNotifierItem tray icon (the D-Bus kind)."""
-    out = busctl("org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher",
-                 "org.freedesktop.DBus.Properties", "Get", "ss",
-                 "org.kde.StatusNotifierWatcher", "RegisteredStatusNotifierItems")
-    pids = set()
-    for name in sni_services(out or ""):
-        reply = busctl("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
-                       "GetConnectionUnixProcessID", "s", name)
-        try:
-            pids.add(json.loads(reply)["data"][0])
-        except (TypeError, ValueError, KeyError, IndexError):
-            continue
-    return pids
-
-
-def single_run():
-    """Holding Cmd+Q autorepeats: only the first run does anything."""
-    path = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp", f"mac-quit-{os.getuid()}.lock")
-    f = open(path, "w")
-    try:
-        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        f.close()
-        return None
-    return f
-
-
-# The modifiers a shortcut can hold. Ctrl is left out: Cmd held down is Ctrl,
-# and Ctrl+Q is what gets typed anyway.
-SHORTCUT_MODIFIERS = ("Super_L", "Super_R", "Shift_L", "Shift_R", "Alt_L", "Alt_R",
-                      "Meta_L", "Meta_R", "Hyper_L", "Hyper_R")
-
-
-def keycodes(d, names):
-    from Xlib import XK
-    return sorted({code for name in names for code, _ in d.keysym_to_keycodes(XK.string_to_keysym(name))})
-
-
-def held(keymap, codes):
-    """The keycodes in codes that an XQueryKeymap bit vector shows down."""
-    return [c for c in codes if keymap[c // 8] & (1 << (c % 8))]
-
-
-class X:
-    """The X server, through python3-xlib."""
-
-    def __init__(self, name=None):
-        from Xlib import X as XC, XK, display
-        from Xlib.ext import res, xtest
-        from Xlib.protocol import event
-        self.XC, self.XK, self.res, self.xtest, self.event = XC, XK, res, xtest, event
-        self.d = display.Display(name)
-        self.root = self.d.screen().root
-        self.atom = self.d.intern_atom
-        self.modifier_keycodes = keycodes(self.d, SHORTCUT_MODIFIERS)
-
-    def _prop(self, window, name):
-        try:
-            p = window.get_full_property(self.atom(name), self.XC.AnyPropertyType)
-        except Exception:
-            return None
-        return list(p.value) if p else None
-
-    def _window(self, wid):
-        return self.d.create_resource_object("window", wid)
-
-    def active_window(self):
-        value = self._prop(self.root, "_NET_ACTIVE_WINDOW")
-        return value[0] if value and value[0] else None
-
-    def window_type(self, wid):
-        value = self._prop(self._window(wid), "_NET_WM_WINDOW_TYPE")
-        return self.d.get_atom_name(value[0]) if value else None
-
-    def wm_class(self, wid):
-        try:
-            return self._window(wid).get_wm_class()
-        except Exception:
-            return None
-
-    def owner_pid(self, wid):
-        try:
-            reply = self.d.res_query_client_ids([{"client": wid, "mask": self.res.LocalClientPIDMask}])
-        except Exception:
-            return None
-        pids = [v.value[0] for v in reply.ids if v.value]
-        return pids[0] if pids else None
-
-    def windows_of(self, pid, app=None):
-        """The process's shown windows; with app, only those of that class."""
-        return [w for w in self._prop(self.root, "_NET_CLIENT_LIST") or []
-                if self.owner_pid(w) == pid and self.window_type(w) in SHOWN_TYPES
-                and (app is None or self.wm_class(w) == app)]
-
-    def has_tray_icon(self, pid):
-        """An icon in the system tray: an XEmbed icon window docked in the
-        tray, or a StatusNotifierItem on the session bus."""
-        tray = self.d.get_selection_owner(self.atom(f"_NET_SYSTEM_TRAY_S{self.d.get_default_screen()}"))
-        if tray and tray != self.XC.NONE:
-            try:
-                icons = tray.query_tree().children
-            except Exception:
-                icons = []
-            if any(self.owner_pid(icon.id) == pid for icon in icons):
-                return True
-        return pid in sni_pids()
-
-    def send_ctrl_q(self, front):
-        """Type Ctrl+Q into front. False, typing nothing, if focus moved away
-        meanwhile or the keyboard map has no Ctrl or Q."""
-        # Wait for the Super and Shift of the shortcut that started us to come
-        # up, then type a plain Ctrl+Q through XTEST. Never xdotool's
-        # --clearmodifiers: it presses the modifiers it lifted again when it
-        # is done, and if Cmd+Q was let go in between, nothing ever releases
-        # that press, so Super stays held and every letter is a shortcut.
-        deadline = time.monotonic() + KEYS_UP_WAIT
-        while self.held_modifiers() and time.monotonic() < deadline:
-            time.sleep(0.02)
-        ctrl, q = (self.d.keysym_to_keycode(self.XK.string_to_keysym(n)) for n in ("Control_L", "q"))
-        if not ctrl or not q or self.active_window() != front:
-            return False
-        for kind, code in ((self.XC.KeyPress, ctrl), (self.XC.KeyPress, q),
-                           (self.XC.KeyRelease, q), (self.XC.KeyRelease, ctrl)):
-            self.xtest.fake_input(self.d, kind, code)
-        self.d.sync()
-        return True
-
-    def close(self, wid):
-        # EWMH _NET_CLOSE_WINDOW, source 2 (a user action): the window
-        # manager asks the app to close it, exactly as the close button does.
-        message = self.event.ClientMessage(window=self._window(wid), client_type=self.atom("_NET_CLOSE_WINDOW"),
-                                           data=(32, [self.XC.CurrentTime, 2, 0, 0, 0]))
-        mask = self.XC.SubstructureRedirectMask | self.XC.SubstructureNotifyMask
-        self.root.send_event(message, event_mask=mask)
-        self.d.flush()
-
-    def held_modifiers(self):
-        return held(self.d.query_keymap(), self.modifier_keycodes)
-
-    alive = staticmethod(alive)
-
-
-def main(argv):
-    if argv[1:] not in ([], ["--dry-run"]):
-        print(__doc__, file=sys.stderr)
-        return 2
-    x = X()
-    if argv[1:] == ["--dry-run"]:
-        front = x.active_window()
-        pid = front and x.owner_pid(front)
-        print(f"front window {front and hex(front)}, process {pid}, "
-              f"tray icon {bool(pid) and x.has_tray_icon(pid)}")
-        return 0
-    lock = single_run()
-    if lock is None:
-        return 0
-    quit_front_app(x)
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main(sys.argv))
-MACQUIT
-)
-ensure_file "$MAC_QUIT" "$MAC_QUIT_SCRIPT" "Cmd+Q quits the app (mac-quit)"
-if [ $? -ne 2 ] && ! sudo test -x "$MAC_QUIT" && ! sudo chmod 755 "$MAC_QUIT"; then
-    print_fail "Cmd+Q quits the app (mac-quit not executable)"
-    FAILED+=("Cmd+Q quits the app")
-fi
+install_helper "$MAC_QUIT" "Cmd+Q quits the app (mac-quit)" || true
 xfconf_set -c xfce4-keyboard-shortcuts -p '/commands/custom/<Super><Shift>q' -s "$MAC_QUIT" --create -t string
 
 # Safety net for a modifier left held down by a synthetic key press (XTEST):
@@ -2352,50 +1595,7 @@ xfconf_set -c xfce4-keyboard-shortcuts -p '/commands/custom/<Super><Shift>q' -s 
 # to Escape with Super (and Shift or Alt) held, so while Super is stuck, plain
 # Escape clears it.
 RELEASE_MODIFIERS="/usr/local/bin/release-modifiers"
-RELEASE_MODIFIERS_SCRIPT=$(cat << 'RELEASEMODS'
-#!/usr/bin/python3
-# Managed by debian-intel-macbook-post-install -- re-running setup.sh rewrites it.
-"""Release every modifier key the X server shows held down.
-
-    release-modifiers    Escape while Super is stuck (bound to Super+Escape)
-
-A key pressed through XTEST (xdotool and the like) and never released stays
-held until something releases it through XTEST too; the physical keyboard
-can't. Releasing a modifier that is not held changes nothing.
-"""
-import sys
-
-from Xlib import X, XK, display
-from Xlib.ext import xtest
-
-MODIFIERS = ("Super_L", "Super_R", "Shift_L", "Shift_R", "Control_L", "Control_R",
-             "Alt_L", "Alt_R", "Meta_L", "Meta_R", "Hyper_L", "Hyper_R", "ISO_Level3_Shift")
-
-
-def held(keymap, codes):
-    """The keycodes in codes that an XQueryKeymap bit vector shows down."""
-    return [c for c in codes if keymap[c // 8] & (1 << (c % 8))]
-
-
-def main():
-    d = display.Display()
-    codes = sorted({code for name in MODIFIERS
-                    for code, _ in d.keysym_to_keycodes(XK.string_to_keysym(name))})
-    for code in held(d.query_keymap(), codes):
-        xtest.fake_input(d, X.KeyRelease, code)
-    d.sync()
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())
-RELEASEMODS
-)
-ensure_file "$RELEASE_MODIFIERS" "$RELEASE_MODIFIERS_SCRIPT" "Escape clears a stuck modifier (release-modifiers)"
-if [ $? -ne 2 ] && ! sudo test -x "$RELEASE_MODIFIERS" && ! sudo chmod 755 "$RELEASE_MODIFIERS"; then
-    print_fail "Escape clears a stuck modifier (release-modifiers not executable)"
-    FAILED+=("Escape clears a stuck modifier")
-fi
+install_helper "$RELEASE_MODIFIERS" "Escape clears a stuck modifier (release-modifiers)" || true
 for combo in '<Super>Escape' '<Super><Shift>Escape' '<Super><Alt>Escape' '<Super><Shift><Alt>Escape' \
              '<Primary><Super>Escape' '<Primary><Super><Shift>Escape'; do
     xfconf_set -c xfce4-keyboard-shortcuts -p "/commands/custom/$combo" -s "$RELEASE_MODIFIERS" --create -t string
@@ -2421,224 +1621,7 @@ WINDOW_KEYS
 # keyd-application-mapper, which rescanned every window on each title change
 # and fell minutes behind on a busy desktop (wrong keys, a CPU core at 100%).
 MAC_APP_KEYS="/usr/local/bin/mac-app-keys"
-sudo tee "$MAC_APP_KEYS" > /dev/null << 'MACAPPKEYS'
-#!/usr/bin/python3
-# Managed by debian-intel-macbook-post-install -- re-running setup.sh rewrites it.
-"""Per-app Mac keys: give keyd the bindings in ~/.config/keyd/app.conf for
-the app in front, and switch them when another app comes to the front.
-
-Started at login. It reacts only to the window manager's "active window
-changed" notice on the root window: never to title changes, and it never
-walks the window tree, so it stays idle while windows redraw. SIGUSR1
-applies the front app's keys again (keyd forgets them when it restarts).
-
-    mac-app-keys                 run
-    mac-app-keys --show CLASS    print the bindings for a window class
-"""
-import fcntl
-import fnmatch
-import os
-import re
-import select
-import shutil
-import signal
-import subprocess
-import sys
-
-CONFIG = os.path.expanduser("~/.config/keyd/app.conf")
-PIDFILE = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}",
-                       "mac-app-keys.pid")
-
-
-def log(message):
-    print(f"mac-app-keys: {message}", file=sys.stderr, flush=True)
-
-
-def normalize_class(wm_class):
-    """The section names app.conf uses: 'Xfce4-terminal' -> 'xfce4-terminal'."""
-    return re.sub(r"[^A-Za-z0-9]+", "-", wm_class).strip("-").lower()
-
-
-def parse_config(text):
-    """([(class pattern, [bindings])] in file order, [problems]). A
-    [class|title] section is skipped: matching titles would mean reacting to
-    every title change, which is what made keyd's own mapper fall behind."""
-    sections, problems, current, skipping = [], [], None, False
-    for n, raw in enumerate(text.splitlines(), 1):
-        line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
-        if line.startswith("[") and line.endswith("]"):
-            name = line[1:-1].strip()
-            skipping = "|" in name
-            if skipping:
-                problems.append(f"line {n}: [{name}] matches a window title, which isn't supported; skipped")
-                current = None
-            else:
-                current = []
-                sections.append((name, current))
-        elif current is not None:
-            current.append(line)
-        elif not skipping:
-            problems.append(f"line {n}: binding outside a section; skipped")
-    return sections, problems
-
-
-def bindings_for(sections, app_class):
-    """Every matching section's bindings, in file order."""
-    found = []
-    for pattern, bindings in sections:
-        if fnmatch.fnmatchcase(app_class, pattern):
-            found.extend(bindings)
-    return found
-
-
-class Config:
-    """app.conf, read again whenever the file changes."""
-
-    def __init__(self, path):
-        self.path, self.stamp, self.sections = path, None, []
-
-    def current(self):
-        try:
-            st = os.stat(self.path)
-            stamp = (st.st_mtime_ns, st.st_size)
-        except OSError:
-            stamp = None
-        if stamp != self.stamp:
-            self.stamp = stamp
-            self.sections = []
-            if stamp is None:
-                log(f"{self.path} not found: no per-app keys")
-            else:
-                with open(self.path, encoding="utf-8") as f:
-                    self.sections, problems = parse_config(f.read())
-                for p in problems:
-                    log(f"{self.path}: {p}")
-        return self.sections
-
-
-class Keyd:
-    """Applies bindings with `keyd bind`, skipping a call that would change
-    nothing. A failed call is retried at the next chance."""
-
-    def __init__(self, command):
-        self.command, self.applied = command, None
-
-    def apply(self, bindings, force=False):
-        bindings = tuple(bindings)
-        if bindings == self.applied and not force:
-            return True
-        try:
-            result = subprocess.run([*self.command, "bind", "reset", *bindings],
-                                    capture_output=True, text=True, timeout=10)
-        except (OSError, subprocess.TimeoutExpired) as err:
-            log(f"keyd bind: {err}")
-            self.applied = None
-            return False
-        if result.returncode != 0:
-            log(f"keyd bind: {(result.stderr or result.stdout).strip()}")
-            self.applied = None
-            return False
-        self.applied = bindings
-        return True
-
-
-def keyd_command():
-    """Debian names the binary keyd.rvaiya (keyd clashes with another package)."""
-    for name in ("keyd.rvaiya", "keyd"):
-        path = shutil.which(name)
-        if path:
-            return [path]
-    return None
-
-
-def take_lock(path):
-    """The pid file, locked for as long as this process runs; None when
-    another instance holds it."""
-    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        os.close(fd)
-        return None
-    os.ftruncate(fd, 0)
-    os.write(fd, f"{os.getpid()}\n".encode())
-    return fd
-
-
-def run():
-    from Xlib import X, Xatom, display, error
-
-    command = keyd_command()
-    if command is None:
-        log("keyd is not installed")
-        return 1
-    if take_lock(PIDFILE) is None:
-        log("already running")
-        return 0
-    dpy = display.Display()
-    dpy.set_error_handler(lambda err, request: None)  # a window can vanish mid-query
-    root = dpy.screen().root
-    active = dpy.intern_atom("_NET_ACTIVE_WINDOW")
-    root.change_attributes(event_mask=X.PropertyChangeMask)
-
-    def front_class():
-        try:
-            prop = root.get_full_property(active, Xatom.WINDOW)
-            if not prop or not prop.value or not prop.value[0]:
-                return ""
-            wm_class = dpy.create_resource_object("window", prop.value[0]).get_wm_class()
-        except error.XError:
-            return ""
-        return normalize_class(wm_class[1]) if wm_class else ""
-
-    config, keyd = Config(CONFIG), Keyd(command)
-    wake_r, wake_w = os.pipe()
-    signal.signal(signal.SIGUSR1, lambda *_: os.write(wake_w, b"u"))
-    signal.signal(signal.SIGTERM, lambda *_: os.write(wake_w, b"t"))
-    signal.signal(signal.SIGINT, lambda *_: os.write(wake_w, b"t"))
-
-    changed, force = True, True
-    while True:
-        # Drain everything queued, then update once: a burst of focus
-        # changes costs one keyd call, not one per event.
-        while dpy.pending_events():
-            event = dpy.next_event()
-            if event.type == X.PropertyNotify and event.atom == active:
-                changed = True
-        if changed or force:
-            keyd.apply(bindings_for(config.current(), front_class()), force)
-            changed = force = False
-        if dpy.pending_events():
-            continue  # arrived while asking X for the class
-        ready, _, _ = select.select([dpy.fileno(), wake_r], [], [])
-        if wake_r in ready:
-            signals = os.read(wake_r, 64)
-            if b"t" in signals:
-                keyd.apply([])  # leave no app's keys behind
-                return 0
-            force = b"u" in signals
-
-
-def main(argv):
-    if len(argv) == 3 and argv[1] == "--show":
-        with open(CONFIG, encoding="utf-8") as f:
-            sections, problems = parse_config(f.read())
-        for p in problems:
-            log(p)
-        print("\n".join(bindings_for(sections, argv[2])))
-        return 0
-    if len(argv) == 1:
-        return run()
-    print(__doc__, file=sys.stderr)
-    return 2
-
-
-if __name__ == "__main__":
-    sys.exit(main(sys.argv))
-MACAPPKEYS
-sudo chmod 755 "$MAC_APP_KEYS"
+install_helper "$MAC_APP_KEYS" "Per-app Mac keys (mac-app-keys)" || true
 
 # Retire what earlier versions installed for keyd's mapper: the script (only
 # while it is the exact v2.5.0 file they downloaded), its keyd name shim and
@@ -3173,104 +2156,7 @@ install_sleep_action kbd-backlight-suspend "$KBD_SUSPEND_HOOK" "Keyboard backlig
 KBD_WATCH="/usr/local/bin/kbd-backlight-follow-display"
 if compgen -G "/sys/class/leds/*kbd_backlight" > /dev/null; then
     install_pkg "libglib2.0-bin" "gdbus (lets the keyboard light follow the display)" || true
-    sudo tee "$KBD_WATCH" > /dev/null << 'KBDWATCH'
-#!/usr/bin/python3
-"""Turn the keyboard backlight off while the display is off, and restore it
-when the display wakes. Installed and started at login by
-debian-intel-macbook-post-install; exits when its login session ends."""
-import glob
-import os
-import re
-import signal
-import subprocess
-import sys
-import time
-
-POLL_SECONDS = 2
-DRM_DIR = "/sys/class/drm"
-SESSIONS_DIR = "/run/systemd/sessions"
-UPOWER = ["gdbus", "call", "--system", "--dest", "org.freedesktop.UPower",
-          "--object-path", "/org/freedesktop/UPower/KbdBacklight", "--method"]
-IFACE = "org.freedesktop.UPower.KbdBacklight."
-
-
-def decide(display_on, brightness, saved):
-    """One poll. saved is the level to restore, or None when this watcher
-    hasn't dimmed the light. Returns (level to set or None, new saved)."""
-    if not display_on:
-        if saved is None and brightness > 0:
-            return 0, brightness
-        return None, saved
-    if saved is not None:
-        # Restore only if the light is still off: a level set meanwhile wins.
-        return (saved if brightness == 0 else None), None
-    return None, None
-
-
-def display_is_on(drm_dir=DRM_DIR):
-    """True while any enabled display output is powered, per the kernel. With
-    no readable output, assume on: never dim on a guess."""
-    states = []
-    for output in glob.glob(os.path.join(drm_dir, "card*-*")):
-        try:
-            with open(os.path.join(output, "enabled")) as f:
-                enabled = f.read().strip()
-            with open(os.path.join(output, "dpms")) as f:
-                dpms = f.read().strip()
-        except OSError:
-            continue
-        if enabled == "enabled":
-            states.append(dpms)
-    return not states or "On" in states
-
-
-def session_alive(session_id, sessions_dir=SESSIONS_DIR):
-    """False once logind has closed (or is closing) the session."""
-    try:
-        with open(os.path.join(sessions_dir, session_id)) as f:
-            return "STATE=closing" not in f.read().split("\n")
-    except OSError:
-        return False
-
-
-def upower(method, *args):
-    out = subprocess.run(UPOWER + [IFACE + method, *map(str, args)],
-                         capture_output=True, text=True, check=True).stdout
-    numbers = re.findall(r"-?\d+", out)
-    return int(numbers[0]) if numbers else None
-
-
-def main():
-    session = os.environ.get("XDG_SESSION_ID", "")
-    try:
-        upower("GetMaxBrightness")
-    except (subprocess.CalledProcessError, OSError) as err:
-        print(f"kbd-backlight-follow-display: no keyboard backlight: {err}", file=sys.stderr)
-        return 0
-    saved = None
-
-    def restore_and_exit(*_):
-        if saved is not None and upower("GetBrightness") == 0:
-            upower("SetBrightness", saved)
-        sys.exit(0)
-
-    signal.signal(signal.SIGTERM, restore_and_exit)
-    signal.signal(signal.SIGINT, restore_and_exit)
-    while not session or session_alive(session):
-        try:
-            level, saved = decide(display_is_on(), upower("GetBrightness"), saved)
-            if level is not None:
-                upower("SetBrightness", level)
-        except (subprocess.CalledProcessError, OSError):
-            pass  # UPower briefly unavailable; try again next poll
-        time.sleep(POLL_SECONDS)
-    restore_and_exit()
-
-
-if __name__ == "__main__":
-    sys.exit(main())
-KBDWATCH
-    sudo chmod 755 "$KBD_WATCH"
+    install_helper "$KBD_WATCH" "Keyboard light follows the display (watcher)" || true
     mkdir -p "$ACTUAL_HOME/.config/autostart"
     cat > "$ACTUAL_HOME/.config/autostart/kbd-backlight-follow-display.desktop" << KBD_AUTOSTART
 [Desktop Entry]

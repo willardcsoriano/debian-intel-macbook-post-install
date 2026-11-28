@@ -82,6 +82,9 @@ project instead.
 
     bash <(curl -s https://raw.githubusercontent.com/willardcsoriano/debian-intel-macbook-post-install/v1.17.0/setup.sh)
 
+Run this way, the script downloads the rest of its release from GitHub first
+(the small helper programs it installs, kept in `files/`), then carries on.
+
 **Theming script** (optional, run after first reboot):
 
     bash <(curl -s https://raw.githubusercontent.com/willardcsoriano/debian-intel-macbook-post-install/v1.17.0/themes.sh)
@@ -472,10 +475,11 @@ script installs and changes, and why.
   for on-demand snapshots only; it does not set up recurring scheduled
   backups.
 - One snapshot per version of the script. Each snapshot records a hash of
-  `setup.sh`; when the newest one already belongs to this version, the run
-  says so and doesn't take another, because re-running the same version
-  changes nothing new. Run from a pipe (`bash <(curl …)`, as in the Quick
-  Start) the script can't read itself to hash, so every run snapshots.
+  `setup.sh` and the helper programs in `files/`; when the newest one already
+  belongs to this version, the run says so and doesn't take another, because
+  re-running the same version changes nothing new. Run as in the Quick Start
+  (`bash <(curl …)`), the hash is of the release it downloads, so the same
+  holds.
 - Two kept. After a new snapshot, the script deletes its own snapshots
   except the oldest (the closest to before it first ran) and the newest.
   Snapshots you take yourself are never touched: the script finds its own by
@@ -957,11 +961,13 @@ patch, `feat` → minor, `!` → major), the changelog, and the version in the
 install links above. Merging it tags and publishes the release. GitHub
 doesn't start checks for a PR its own token opened, so close and reopen the
 release PR to run them before merging:
-`gh pr close N && gh pr reopen N && gh pr merge N --auto --rebase --delete-branch`.
+`gh pr close N && gh pr reopen N && gh pr merge N --auto --merge --delete-branch --subject "Merge #N from BRANCH" --body ""`.
 
-Pull requests are merged by rebasing, and the repository has merge commits
-turned off. A merge commit repeats the PR title in its message, and
-release-please would list every change twice.
+Pull requests are merged with a merge commit that carries a neutral
+message, as above, and the repository allows only merge commits. GitHub's
+default merge message repeats the PR title, which release-please would list
+as one more change, so merge through `gh` with `--subject`, never GitHub's
+merge button.
 
 ---
 
