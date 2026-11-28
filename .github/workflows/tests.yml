@@ -21,8 +21,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      # The emoji picker's test reads Debian's Unicode emoji list
+      # The emoji picker's test reads Debian's Unicode emoji list. The
+      # stuck-modifier tests run mac-quit and release-modifiers against a real
+      # X server (Xvfb), pressing keys through XTEST with xdotool.
       - name: Install test dependencies
-        run: sudo apt-get update && sudo apt-get install -y unicode-data libxfce4ui-common
+        run: sudo apt-get update && sudo apt-get install -y unicode-data libxfce4ui-common xvfb xdotool python3-xlib
       - name: Run tests
         run: python3 -m unittest discover -s tests -v

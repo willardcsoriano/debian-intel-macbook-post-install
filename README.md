@@ -417,6 +417,11 @@ See [Automatic Security Updates](#automatic-security-updates) and
   If wifi is simply off, run `nmcli radio wifi on`. For a Bluetooth phone
   tether that fails, run `fix-wifi --bluetooth`. To tell which problem it
   is from the logs, see [Wifi Recovery](docs/wifi-recovery.md).
+- **Every letter opens something (W the window switcher, E Files, P
+  display settings).** A modifier is stuck down, almost always Super. Press
+  **Escape** once: with Super held, Escape runs `release-modifiers`, which
+  lets go of every modifier. Tapping Cmd can't clear it, because Cmd never
+  sends Super.
 - **The webcam is flaky.** The FaceTime HD driver is a community
   reverse-engineered driver, not officially supported — see
   [Known Limitations](#known-limitations).
