@@ -89,6 +89,47 @@ def function(name):
     return re.search(rf"(?ms)^{name}\(\) \{{\n.*?^\}}\n", TEXT).group(0)
 
 
+class SnapshotVersion(unittest.TestCase):
+    """The hash a snapshot is recorded under covers setup.sh and files/, so a
+    changed helper alone still counts as a new version."""
+
+    def sum_of(self, checkout):
+        line = re.search(r"(?ms)^SCRIPT_SUM=\$\(.*?cut -c1-12\)\n", TEXT).group(0)
+        r = subprocess.run(["bash", "-c", 'SETUP_SELF="$1/setup.sh" SETUP_FILES="$1/files"\n' + line +
+                            'echo "$SCRIPT_SUM"', "_", checkout], capture_output=True, text=True, timeout=30)
+        return r.stdout.strip()
+
+    def test_a_change_to_either_is_a_new_version(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        os.makedirs(os.path.join(d, "files", "bin"))
+        for name, text in (("setup.sh", "a\n"), ("files/bin/tool", "b\n")):
+            with open(os.path.join(d, name), "w") as f:
+                f.write(text)
+        first = self.sum_of(d)
+        self.assertRegex(first, r"^[0-9a-f]{12}$")
+        self.assertEqual(self.sum_of(d), first)
+        with open(os.path.join(d, "files", "bin", "tool"), "a") as f:
+            f.write("c\n")
+        second = self.sum_of(d)
+        self.assertNotEqual(second, first)
+        with open(os.path.join(d, "setup.sh"), "a") as f:
+            f.write("d\n")
+        self.assertNotIn(self.sum_of(d), (first, second))
+
+    def test_the_same_release_in_another_place_has_the_same_version(self):
+        sums = []
+        for _ in range(2):
+            d = tempfile.mkdtemp()
+            self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+            os.makedirs(os.path.join(d, "files"))
+            for name, text in (("setup.sh", "a\n"), ("files/tool", "b\n")):
+                with open(os.path.join(d, name), "w") as f:
+                    f.write(text)
+            sums.append(self.sum_of(d))
+        self.assertEqual(sums[0], sums[1])
+
+
 class InstallHelper(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()
@@ -116,11 +157,13 @@ class InstallHelper(unittest.TestCase):
         self.install()
         self.assertIn("rc=1 failed=0", self.install())
 
-    def test_a_lost_exec_bit_comes_back(self):
+    def test_its_mode_comes_back_to_755(self):
         self.install()
-        os.chmod(self.target, 0o644)
-        self.assertIn("rc=1 failed=0", self.install())
-        self.assertTrue(os.access(self.target, os.X_OK))
+        for mode in (0o644, 0o700):
+            with self.subTest(mode=oct(mode)):
+                os.chmod(self.target, mode)
+                self.assertIn("rc=1 failed=0", self.install())
+                self.assertEqual(os.stat(self.target).st_mode & 0o777, 0o755)
 
     def test_an_edited_copy_is_rewritten(self):
         self.install()
@@ -149,8 +192,11 @@ class InstallHelper(unittest.TestCase):
 
 
 def bootstrap():
-    """The SOURCE FILES block at the top of setup.sh."""
-    m = re.search(r"(?ms)^# SOURCE FILES\n.*?^# OPTIONS\n", TEXT)
+    """The OPTIONS and SOURCE FILES blocks at the top of setup.sh."""
+    m = re.search(r"(?ms)^# OPTIONS\n.*?^# COLORS\n", TEXT)
+    self_check = "SETUP_SELF" in m.group(0) and m.group(0).index("# OPTIONS") < m.group(0).index("# SOURCE FILES")
+    if not self_check:
+        raise LookupError("OPTIONS then SOURCE FILES not found at the top of setup.sh")
     return m.group(0)
 
 
@@ -179,14 +225,20 @@ class Bootstrap(unittest.TestCase):
             f.write(buf.getvalue())
         return path
 
-    def run_script(self, where, curl_body):
+    def write_script(self, where, curl_body):
         with open(os.path.join(self.bin, "curl"), "w") as f:
             f.write(f'#!/bin/sh\necho "$@" >> "{self.calls}"\n{curl_body}\n')
         os.chmod(os.path.join(self.bin, "curl"), 0o755)
         script = os.path.join(where, "setup.sh")
         with open(script, "w") as f:
             f.write("set -uo pipefail\n" + bootstrap() + 'echo "local setup.sh carried on with: $*"\n')
-        return subprocess.run(["bash", script, "--no-snapshot"], capture_output=True, text=True, timeout=60,
+        return script
+
+    def run_script(self, where, curl_body, *args, how=None):
+        script = self.write_script(where, curl_body)
+        args = args or ("--no-snapshot",)
+        command = how(script, args) if how else ["bash", script, *args]
+        return subprocess.run(command, capture_output=True, text=True, timeout=60, cwd=self.dir,
                               env=dict(os.environ, PATH=self.bin + ":/usr/bin:/bin", TMPDIR=self.dir))
 
     def curl_calls(self):
@@ -213,6 +265,44 @@ class Bootstrap(unittest.TestCase):
         self.assertEqual(len(self.curl_calls()), 1)
         self.assertIn(f"/archive/refs/tags/{version}.tar.gz", self.curl_calls()[0])
         self.assertIn("-f", self.curl_calls()[0].split()[0])
+
+    def test_from_a_pipe_it_runs_the_release(self):
+        # The Quick Start's bash <(curl …): the script is /dev/fd/N.
+        alone = os.path.join(self.dir, "alone")
+        os.makedirs(alone)
+        r = self.run_script(alone, f'cat "{self.tarball()}"',
+                            how=lambda script, args: ["bash", "-c", 'bash <(cat "$0") "$@"', script, *args])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("released setup.sh ran with: --no-snapshot", r.stdout)
+
+    def test_from_stdin_it_runs_the_release(self):
+        # curl | bash: no path at all, and set -u must not trip over that.
+        alone = os.path.join(self.dir, "alone")
+        os.makedirs(alone)
+        os.makedirs(os.path.join(self.dir, "files"))   # a files/ in the cwd is not ours
+        r = self.run_script(alone, f'cat "{self.tarball()}"',
+                            how=lambda script, args: ["bash", "-c", 'bash -s -- "$@" < "$0"', script, *args])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("unbound variable", r.stderr)
+        self.assertIn("released setup.sh ran with: --no-snapshot", r.stdout)
+
+    def test_a_symlink_to_a_checkout_runs_the_checkout(self):
+        checkout = os.path.join(self.dir, "checkout")
+        os.makedirs(os.path.join(checkout, "files"))
+        script = self.write_script(checkout, "exit 99")
+        link = os.path.join(self.dir, "bin", "setup-link.sh")
+        os.symlink(script, link)
+        r = subprocess.run(["bash", link, "--no-snapshot"], capture_output=True, text=True, timeout=60,
+                           env=dict(os.environ, PATH=self.bin + ":/usr/bin:/bin"))
+        self.assertIn("local setup.sh carried on with: --no-snapshot", r.stdout)
+        self.assertEqual(self.curl_calls(), [])
+
+    def test_a_bad_option_stops_before_any_download(self):
+        alone = os.path.join(self.dir, "alone")
+        os.makedirs(alone)
+        r = self.run_script(alone, f'cat "{self.tarball()}"', "--bogus")
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(self.curl_calls(), [])
 
     def test_a_failed_download_stops(self):
         alone = os.path.join(self.dir, "alone")
