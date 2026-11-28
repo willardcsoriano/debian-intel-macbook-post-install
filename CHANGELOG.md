@@ -2,6 +2,19 @@
 
 Releases from v1.14.0 on are written here by release-please from the commit titles. Earlier releases are in the README's Version History and on the [GitHub Releases](https://github.com/willardcsoriano/debian-intel-macbook-post-install/releases) page.
 
+## [1.17.0](https://github.com/willardcsoriano/debian-intel-macbook-post-install/compare/v1.16.1...v1.17.0) (2026-11-28)
+
+
+### Features
+
+* **keys:** Cmd+Q quits the front app, even one that hides in the tray ([da84292](https://github.com/willardcsoriano/debian-intel-macbook-post-install/commit/da842928ac25b8c59374840e4efd23875510154a)), closes [#84](https://github.com/willardcsoriano/debian-intel-macbook-post-install/issues/84)
+* **keys:** Escape clears a modifier left stuck down ([cd0b2e6](https://github.com/willardcsoriano/debian-intel-macbook-post-install/commit/cd0b2e6675382e3298b852963ea6ab6fc719d7a5)), closes [#83](https://github.com/willardcsoriano/debian-intel-macbook-post-install/issues/83)
+
+
+### Bug Fixes
+
+* **keys:** signal only a tray app with Cmd+Q, and close only the front app ([f0f62ee](https://github.com/willardcsoriano/debian-intel-macbook-post-install/commit/f0f62eea2997fc5088bbed58fdbf656c80d9c067)), closes [#84](https://github.com/willardcsoriano/debian-intel-macbook-post-install/issues/84)
+
 ## [1.16.1](https://github.com/willardcsoriano/debian-intel-macbook-post-install/compare/v1.16.0...v1.16.1) (2026-11-28)
 
 
