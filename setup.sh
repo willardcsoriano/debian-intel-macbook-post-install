@@ -2062,22 +2062,27 @@ MAC_QUIT_SCRIPT=$(cat << 'MACQUIT'
 
 Linux apps quit on Ctrl+Q, so that is asked first. An app that ignores it has
 its windows closed the normal way, so it can still ask to save. If it is then
-still running with no window left (it went to the system tray), it is asked
-to exit with SIGTERM. Never a force-kill, and it stops as soon as the app
-shows anything new, such as a save prompt: the user answers that.
+still running with no window left and an icon in the system tray, it went to
+the tray instead of quitting, and it is asked to exit with SIGTERM. Never a
+force-kill, and it stops as soon as the app shows anything new, such as a save
+prompt: the user answers that. An app still running without a tray icon may
+just be slow to finish quitting, and is left alone.
 
 The process comes from the X server (X-Resource), not from the window's own
 _NET_WM_PID, which a sandboxed app sets to a number from its own namespace.
 """
+import fcntl
+import json
 import os
 import signal
+import subprocess
 import sys
 import time
 
 CTRL_Q_WAIT = 1.5   # seconds the app has to react to Ctrl+Q
 KEYS_UP_WAIT = 1.0  # seconds for the shortcut's own modifiers to come up
-CLOSE_WAIT = 3.0    # seconds to close its windows (it may ask first)
-TRAY_GRACE = 0.5    # windowless this long and still running: it is in the tray
+CLOSE_WAIT = 5.0    # seconds to close its windows (it may ask first)
+TRAY_GRACE = 2.0    # windowless this long, still running, with a tray icon
 POLL = 0.1
 # Windows that belong to the app as the user sees it. A notification or a
 # tooltip appearing is not the app answering Ctrl+Q.
@@ -2091,16 +2096,20 @@ def quit_front_app(x, clock=time.monotonic, sleep=time.sleep):
         return "nothing"  # the desktop or a panel is in front
     pid = x.owner_pid(front)
     if pid is None:
-        x.send_ctrl_q()   # remote or unknown owner: can't follow it further
+        x.send_ctrl_q(front)   # remote or unknown owner: can't follow it further
         return "ctrl-q only"
-    before = set(x.windows_of(pid))
-    x.send_ctrl_q()
+    # The app is the process and its window class: a browser's web apps
+    # share its process but have a class of their own.
+    app = x.wm_class(front)
+    before = set(x.windows_of(pid, app))
+    if not x.send_ctrl_q(front):
+        return "focus moved"   # or Ctrl+Q can't be typed: do nothing more
     deadline = clock() + CTRL_Q_WAIT
     while clock() < deadline:
         sleep(POLL)
         if not x.alive(pid):
             return "quit"
-        if set(x.windows_of(pid)) != before:
+        if set(x.windows_of(pid, app)) != before:
             return "app answered"   # quitting, or asking something
     for window in before:
         x.close(window)
@@ -2109,12 +2118,18 @@ def quit_front_app(x, clock=time.monotonic, sleep=time.sleep):
         sleep(POLL)
         if not x.alive(pid):
             return "closed"
-        if x.windows_of(pid):
+        if x.windows_of(pid, app):
             empty_since = None
             continue
         empty_since = clock() if empty_since is None else empty_since
-        if clock() - empty_since >= TRAY_GRACE:
-            return "terminated" if terminate(pid) else "left running"
+        if clock() - empty_since < TRAY_GRACE:
+            continue
+        # Its windows are gone. With another window of the same process still
+        # open (another app sharing it), or no tray icon, there is nothing
+        # left to quit, or it is still finishing: leave it.
+        if x.windows_of(pid) or not x.has_tray_icon(pid):
+            return "left running"
+        return "terminated" if terminate(pid) else "left running"
     return "left open"   # a window stayed: the app is asking the user
 
 
@@ -2139,6 +2154,53 @@ def terminate(pid):
     return True
 
 
+def sni_services(busctl_json):
+    """Bus names in busctl's JSON for StatusNotifierWatcher's
+    RegisteredStatusNotifierItems: each item is "name/object/path" or a name."""
+    try:
+        items = json.loads(busctl_json)["data"][0]["data"]
+    except (ValueError, KeyError, IndexError, TypeError):
+        return []
+    return [item.split("/", 1)[0] for item in items if isinstance(item, str) and item]
+
+
+def busctl(*args):
+    try:
+        r = subprocess.run(["busctl", "--user", "--json=short", "call", *args],
+                           capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return r.stdout if r.returncode == 0 else None
+
+
+def sni_pids():
+    """Processes with a StatusNotifierItem tray icon (the D-Bus kind)."""
+    out = busctl("org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher",
+                 "org.freedesktop.DBus.Properties", "Get", "ss",
+                 "org.kde.StatusNotifierWatcher", "RegisteredStatusNotifierItems")
+    pids = set()
+    for name in sni_services(out or ""):
+        reply = busctl("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                       "GetConnectionUnixProcessID", "s", name)
+        try:
+            pids.add(json.loads(reply)["data"][0])
+        except (TypeError, ValueError, KeyError, IndexError):
+            continue
+    return pids
+
+
+def single_run():
+    """Holding Cmd+Q autorepeats: only the first run does anything."""
+    path = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp", f"mac-quit-{os.getuid()}.lock")
+    f = open(path, "w")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        return None
+    return f
+
+
 # The modifiers a shortcut can hold. Ctrl is left out: Cmd held down is Ctrl,
 # and Ctrl+Q is what gets typed anyway.
 SHORTCUT_MODIFIERS = ("Super_L", "Super_R", "Shift_L", "Shift_R", "Alt_L", "Alt_R",
@@ -2158,12 +2220,12 @@ def held(keymap, codes):
 class X:
     """The X server, through python3-xlib."""
 
-    def __init__(self):
+    def __init__(self, name=None):
         from Xlib import X as XC, XK, display
-        from Xlib.ext import res
+        from Xlib.ext import res, xtest
         from Xlib.protocol import event
-        self.XC, self.XK, self.res, self.event = XC, XK, res, event
-        self.d = display.Display()
+        self.XC, self.XK, self.res, self.xtest, self.event = XC, XK, res, xtest, event
+        self.d = display.Display(name)
         self.root = self.d.screen().root
         self.atom = self.d.intern_atom
         self.modifier_keycodes = keycodes(self.d, SHORTCUT_MODIFIERS)
@@ -2186,6 +2248,12 @@ class X:
         value = self._prop(self._window(wid), "_NET_WM_WINDOW_TYPE")
         return self.d.get_atom_name(value[0]) if value else None
 
+    def wm_class(self, wid):
+        try:
+            return self._window(wid).get_wm_class()
+        except Exception:
+            return None
+
     def owner_pid(self, wid):
         try:
             reply = self.d.res_query_client_ids([{"client": wid, "mask": self.res.LocalClientPIDMask}])
@@ -2194,11 +2262,28 @@ class X:
         pids = [v.value[0] for v in reply.ids if v.value]
         return pids[0] if pids else None
 
-    def windows_of(self, pid):
+    def windows_of(self, pid, app=None):
+        """The process's shown windows; with app, only those of that class."""
         return [w for w in self._prop(self.root, "_NET_CLIENT_LIST") or []
-                if self.owner_pid(w) == pid and self.window_type(w) in SHOWN_TYPES]
+                if self.owner_pid(w) == pid and self.window_type(w) in SHOWN_TYPES
+                and (app is None or self.wm_class(w) == app)]
 
-    def send_ctrl_q(self):
+    def has_tray_icon(self, pid):
+        """An icon in the system tray: an XEmbed icon window docked in the
+        tray, or a StatusNotifierItem on the session bus."""
+        tray = self.d.get_selection_owner(self.atom(f"_NET_SYSTEM_TRAY_S{self.d.get_default_screen()}"))
+        if tray and tray != self.XC.NONE:
+            try:
+                icons = tray.query_tree().children
+            except Exception:
+                icons = []
+            if any(self.owner_pid(icon.id) == pid for icon in icons):
+                return True
+        return pid in sni_pids()
+
+    def send_ctrl_q(self, front):
+        """Type Ctrl+Q into front. False, typing nothing, if focus moved away
+        meanwhile or the keyboard map has no Ctrl or Q."""
         # Wait for the Super and Shift of the shortcut that started us to come
         # up, then type a plain Ctrl+Q through XTEST. Never xdotool's
         # --clearmodifiers: it presses the modifiers it lifted again when it
@@ -2207,12 +2292,14 @@ class X:
         deadline = time.monotonic() + KEYS_UP_WAIT
         while self.held_modifiers() and time.monotonic() < deadline:
             time.sleep(0.02)
-        from Xlib.ext import xtest
         ctrl, q = (self.d.keysym_to_keycode(self.XK.string_to_keysym(n)) for n in ("Control_L", "q"))
+        if not ctrl or not q or self.active_window() != front:
+            return False
         for kind, code in ((self.XC.KeyPress, ctrl), (self.XC.KeyPress, q),
                            (self.XC.KeyRelease, q), (self.XC.KeyRelease, ctrl)):
-            xtest.fake_input(self.d, kind, code)
+            self.xtest.fake_input(self.d, kind, code)
         self.d.sync()
+        return True
 
     def close(self, wid):
         # EWMH _NET_CLOSE_WINDOW, source 2 (a user action): the window
@@ -2236,7 +2323,12 @@ def main(argv):
     x = X()
     if argv[1:] == ["--dry-run"]:
         front = x.active_window()
-        print(f"front window {front and hex(front)}, process {front and x.owner_pid(front)}")
+        pid = front and x.owner_pid(front)
+        print(f"front window {front and hex(front)}, process {pid}, "
+              f"tray icon {bool(pid) and x.has_tray_icon(pid)}")
+        return 0
+    lock = single_run()
+    if lock is None:
         return 0
     quit_front_app(x)
     return 0
@@ -2304,7 +2396,8 @@ if [ $? -ne 2 ] && ! sudo test -x "$RELEASE_MODIFIERS" && ! sudo chmod 755 "$REL
     print_fail "Escape clears a stuck modifier (release-modifiers not executable)"
     FAILED+=("Escape clears a stuck modifier")
 fi
-for combo in '<Super>Escape' '<Super><Shift>Escape' '<Super><Alt>Escape' '<Super><Shift><Alt>Escape'; do
+for combo in '<Super>Escape' '<Super><Shift>Escape' '<Super><Alt>Escape' '<Super><Shift><Alt>Escape' \
+             '<Primary><Super>Escape' '<Primary><Super><Shift>Escape'; do
     xfconf_set -c xfce4-keyboard-shortcuts -p "/commands/custom/$combo" -s "$RELEASE_MODIFIERS" --create -t string
 done
 

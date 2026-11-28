@@ -112,7 +112,7 @@ class MacQuitTypesCtrlQ(XServer):
         self.xdotool("keydown", "Super_L", "Shift_L")
         if release_after is not None:
             threading.Timer(release_after, self.xdotool, ("keyup", "Super_L", "Shift_L")).start()
-        self.mac_quit().send_ctrl_q()
+        self.assertTrue(self.mac_quit().send_ctrl_q(None))
 
     def mac_quit(self):
         x = QUIT.X()
@@ -137,8 +137,85 @@ class MacQuitTypesCtrlQ(XServer):
         self.assertEqual(self.held(), [])
 
     def test_ctrl_is_released_too(self):
-        self.mac_quit().send_ctrl_q()
+        self.mac_quit().send_ctrl_q(None)
         self.assertEqual(self.held(), [])
+
+    def test_focus_moved_meanwhile_types_nothing(self):
+        self.focused_window()
+        x = self.mac_quit()
+        root = self.d.screen().root
+        root.change_property(self.d.intern_atom("_NET_ACTIVE_WINDOW"), self.d.intern_atom("WINDOW"), 32, [0x123])
+        self.d.sync()
+        self.addCleanup(lambda: (root.delete_property(self.d.intern_atom("_NET_ACTIVE_WINDOW")), self.d.sync()))
+        self.assertFalse(x.send_ctrl_q(0x456))
+        self.assertEqual(self.key_presses(), [])
+
+    def test_no_keycode_for_ctrl_types_nothing(self):
+        self.focused_window()
+        x = self.mac_quit()
+        x.d.keysym_to_keycode = lambda keysym: 0
+        self.assertFalse(x.send_ctrl_q(None))
+        self.assertEqual(self.key_presses(), [])
+
+
+class RealAdapter(XServer):
+    """mac-quit's X adapter against windows a separate process owns."""
+
+    CHILD = r"""
+import sys, time
+from Xlib import display, X
+d = display.Display()
+root = d.screen().root
+parent = d.create_resource_object("window", int(sys.argv[1])) if len(sys.argv) > 1 else root
+w = parent.create_window(0, 0, 10, 10, 0, d.screen().root_depth)
+w.set_wm_class("app", "App")
+w.change_property(d.intern_atom("_NET_WM_WINDOW_TYPE"), d.intern_atom("ATOM"), 32,
+                  [d.intern_atom("_NET_WM_WINDOW_TYPE_NORMAL")])
+d.sync()
+print(w.id, flush=True)
+time.sleep(60)
+"""
+
+    def child_window(self, *args):
+        p = subprocess.Popen([sys.executable, "-c", self.CHILD, *args], stdout=subprocess.PIPE, text=True,
+                             env=dict(os.environ, DISPLAY=self.display))
+        self.addCleanup(lambda: (p.kill(), p.wait()))
+        return p, int(p.stdout.readline())
+
+    def client_list(self, *ids):
+        root = self.d.screen().root
+        atom = self.d.intern_atom("_NET_CLIENT_LIST")
+        root.change_property(atom, self.d.intern_atom("WINDOW"), 32, list(ids))
+        self.d.sync()
+        self.addCleanup(lambda: (root.delete_property(atom), self.d.sync()))
+
+    def test_owner_class_and_windows_come_from_the_x_server(self):
+        p, wid = self.child_window()
+        other, other_wid = self.child_window()
+        self.client_list(wid, other_wid)
+        x = QUIT.X(self.display)
+        self.addCleanup(x.d.close)
+        self.assertEqual(x.owner_pid(wid), p.pid)
+        self.assertEqual(x.wm_class(wid), ("app", "App"))
+        self.assertEqual(x.window_type(wid), "_NET_WM_WINDOW_TYPE_NORMAL")
+        self.assertEqual(x.windows_of(p.pid), [wid])
+        self.assertEqual(x.windows_of(p.pid, ("app", "App")), [wid])
+        self.assertEqual(x.windows_of(p.pid, ("other", "Other")), [])
+
+    def test_an_icon_docked_in_the_xembed_tray_counts(self):
+        from Xlib import X
+        screen = self.d.screen()
+        tray = screen.root.create_window(0, 0, 50, 50, 0, screen.root_depth)
+        tray.set_selection_owner(self.d.intern_atom("_NET_SYSTEM_TRAY_S0"), X.CurrentTime)
+        self.d.sync()
+        self.addCleanup(tray.destroy)
+        docked, _ = self.child_window(str(tray.id))
+        loose, _ = self.child_window()
+        x = QUIT.X(self.display)
+        self.addCleanup(x.d.close)
+        self.assertTrue(x.has_tray_icon(docked.pid))
+        self.assertEqual(QUIT.sni_pids() & {loose.pid}, set())
+        self.assertFalse(x.has_tray_icon(loose.pid))
 
 
 class ReleaseModifiers(XServer):
