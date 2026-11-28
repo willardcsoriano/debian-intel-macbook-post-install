@@ -82,6 +82,9 @@ project instead.
 
     bash <(curl -s https://raw.githubusercontent.com/willardcsoriano/debian-intel-macbook-post-install/v1.17.0/setup.sh)
 
+Run this way, the script downloads the rest of its release from GitHub first
+(the small helper programs it installs, kept in `files/`), then carries on.
+
 **Theming script** (optional, run after first reboot):
 
     bash <(curl -s https://raw.githubusercontent.com/willardcsoriano/debian-intel-macbook-post-install/v1.17.0/themes.sh)

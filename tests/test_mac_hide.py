@@ -16,7 +16,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 import keyd_validate  # noqa: E402
 import setup_extract  # noqa: E402
 
-SOURCE = setup_extract.heredoc(r"^sudo tee \"\$MAC_HIDE\" > /dev/null << 'MACHIDE'$", "MACHIDE")
+SOURCE = setup_extract.helper("mac-hide")
 HIDE = types.ModuleType("mac_hide")
 exec(compile(SOURCE, "mac-hide", "exec"), HIDE.__dict__)
 

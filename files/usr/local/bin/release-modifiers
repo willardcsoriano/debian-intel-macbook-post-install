@@ -1,0 +1,36 @@
+#!/usr/bin/python3
+# Managed by debian-intel-macbook-post-install -- re-running setup.sh rewrites it.
+"""Release every modifier key the X server shows held down.
+
+    release-modifiers    Escape while Super is stuck (bound to Super+Escape)
+
+A key pressed through XTEST (xdotool and the like) and never released stays
+held until something releases it through XTEST too; the physical keyboard
+can't. Releasing a modifier that is not held changes nothing.
+"""
+import sys
+
+from Xlib import X, XK, display
+from Xlib.ext import xtest
+
+MODIFIERS = ("Super_L", "Super_R", "Shift_L", "Shift_R", "Control_L", "Control_R",
+             "Alt_L", "Alt_R", "Meta_L", "Meta_R", "Hyper_L", "Hyper_R", "ISO_Level3_Shift")
+
+
+def held(keymap, codes):
+    """The keycodes in codes that an XQueryKeymap bit vector shows down."""
+    return [c for c in codes if keymap[c // 8] & (1 << (c % 8))]
+
+
+def main():
+    d = display.Display()
+    codes = sorted({code for name in MODIFIERS
+                    for code, _ in d.keysym_to_keycodes(XK.string_to_keysym(name))})
+    for code in held(d.query_keymap(), codes):
+        xtest.fake_input(d, X.KeyRelease, code)
+    d.sync()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

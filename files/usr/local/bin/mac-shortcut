@@ -1,0 +1,143 @@
+#!/usr/bin/python3
+# Managed by debian-intel-macbook-post-install -- re-running setup.sh rewrites it.
+"""macOS keys that need more than one command.
+
+    mac-shortcut emoji          Ctrl+Cmd+Space / Fn+E: pick an emoji, type it
+                                and copy it to the clipboard
+    mac-shortcut toggle-dock    Option+Cmd+D / Fn+A: Dock auto-hide on or off
+    mac-shortcut volume STEP    Option+Shift+volume keys: change the volume by
+                                STEP percent (e.g. -1), between 0 and 100
+    mac-shortcut invert         Ctrl+Option+Cmd+8: invert the screen's colours;
+                                again restores them
+"""
+import os
+import re
+import subprocess
+import sys
+
+EMOJI_TEST = "/usr/share/unicode/emoji/emoji-test.txt"
+PLANK = "net.launchpad.plank"
+DOCK_SCHEMA = "net.launchpad.plank.dock.settings:/net/launchpad/plank/docks/{}/"
+DOCK_DEFAULT_MODE = "'intelligent'"
+
+
+def emoji_entries(text):
+    """'😀 grinning face' for each fully-qualified emoji in emoji-test.txt."""
+    entries = []
+    for line in text.splitlines():
+        code, _, rest = line.partition("#")
+        if "; fully-qualified" not in code:
+            continue
+        parts = rest.strip().split(" ", 2)  # emoji, Unicode version, name
+        if len(parts) == 3:
+            entries.append(f"{parts[0]} {parts[2]}")
+    return entries
+
+
+def next_dock_mode(current, saved):
+    """(mode to set, mode to remember). Auto-hide on remembers the mode it
+    replaces; off restores it."""
+    if current == "'auto'":
+        return saved or DOCK_DEFAULT_MODE, None
+    return "'auto'", current
+
+
+def new_volume(pactl_output, step):
+    """The default sink's volume after a step, from `pactl get-sink-volume`."""
+    m = re.search(r"(\d+)%", pactl_output)
+    if not m:
+        raise ValueError("no volume in pactl output")
+    return max(0, min(100, int(m.group(1)) + step))
+
+
+def inverted(ramp):
+    """A gamma ramp with its colours inverted: the same curve, read from the
+    top. Reversing twice gives the ramp back, so the key toggles, and any
+    calibration already in the ramp survives the round trip."""
+    return list(reversed(ramp))
+
+
+def run(*cmd, **kw):
+    return subprocess.run(cmd, capture_output=True, text=True, check=True, **kw).stdout
+
+
+def emoji():
+    with open(EMOJI_TEST, encoding="utf-8") as f:
+        entries = emoji_entries(f.read())
+    picked = subprocess.run(["rofi", "-dmenu", "-i", "-p", "Emoji"], input="\n".join(entries),
+                            capture_output=True, text=True)
+    if picked.returncode != 0 or not picked.stdout.strip():
+        return 0  # closed without choosing
+    char = picked.stdout.split(" ", 1)[0].strip()
+    subprocess.run(["xclip", "-selection", "clipboard"], input=char, text=True, check=False)
+    subprocess.run(["xdotool", "type", "--clearmodifiers", "--", char], check=False)
+    return 0
+
+
+def toggle_dock():
+    docks = re.findall(r"'([^']+)'", run("gsettings", "get", PLANK, "enabled-docks"))
+    if not docks:
+        return 1
+    schema = DOCK_SCHEMA.format(docks[0])
+    state = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"),
+                         "mac-shortcut-dock-mode")
+    try:
+        with open(state) as f:
+            saved = f.read().strip() or None
+    except OSError:
+        saved = None
+    mode, remember = next_dock_mode(run("gsettings", "get", schema, "hide-mode").strip(), saved)
+    run("gsettings", "set", schema, "hide-mode", mode)
+    if remember:
+        os.makedirs(os.path.dirname(state), exist_ok=True)
+        with open(state, "w") as f:
+            f.write(remember + "\n")
+    return 0
+
+
+def volume(step):
+    level = new_volume(run("pactl", "get-sink-volume", "@DEFAULT_SINK@"), step)
+    run("pactl", "set-sink-volume", "@DEFAULT_SINK@", f"{level}%")
+    return 0
+
+
+def invert():
+    """Invert every lit display's gamma ramp through RandR. Exit 1 when no
+    display took it, so a silent no-op cannot pass for success."""
+    from Xlib import display
+    from Xlib.ext import randr
+    disp = display.Display()
+    root = disp.screen().root
+    resources = randr.get_screen_resources(root)
+    done = 0
+    for crtc in resources.crtcs:
+        if not randr.get_crtc_info(root, crtc, resources.config_timestamp).outputs:
+            continue  # not driving a display
+        gamma = randr.get_crtc_gamma(root, crtc)
+        if not gamma.red:
+            continue  # no ramp to change
+        randr.set_crtc_gamma(root, crtc, len(gamma.red),
+                             inverted(gamma.red), inverted(gamma.green), inverted(gamma.blue))
+        done += 1
+    disp.sync()
+    if not done:
+        print("mac-shortcut: no display has a gamma ramp to invert", file=sys.stderr)
+        return 1
+    return 0
+
+
+def main(argv):
+    if argv[1:] == ["emoji"]:
+        return emoji()
+    if argv[1:] == ["toggle-dock"]:
+        return toggle_dock()
+    if argv[1:] == ["invert"]:
+        return invert()
+    if len(argv) == 3 and argv[1] == "volume" and re.fullmatch(r"[+-]?\d+", argv[2]):
+        return volume(int(argv[2]))
+    print(__doc__, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

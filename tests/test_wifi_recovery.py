@@ -1,5 +1,5 @@
 """fix-wifi and wifi-watchdog, the wifi recovery tools setup.sh installs
-(docs/wifi-recovery.md): the scripts as setup.sh writes them, the watchdog's
+(docs/wifi-recovery.md): the scripts as setup.sh installs them, the watchdog's
 poll-loop scenarios (tests/wifi_watchdog_scenarios.sh), fix-wifi against a
 fake nmcli, and the user service.
 
@@ -24,8 +24,8 @@ def content(variable, terminator):
     return setup_extract.heredoc(rf"^{variable}=\$\(cat << '{terminator}'$", terminator)
 
 
-FIX_WIFI = content("FIX_WIFI_CONTENT", "FIXWIFI")
-WATCHDOG = content("WIFI_WATCHDOG_CONTENT", "WIFIWATCHDOG")
+FIX_WIFI = setup_extract.helper("fix-wifi")
+WATCHDOG = setup_extract.helper("wifi-watchdog")
 UNIT = content("WIFI_WATCHDOG_UNIT_CONTENT", "WIFIWATCHDOGUNIT")
 
 
@@ -45,13 +45,11 @@ def write(directory, name, text, mode=0o755):
 
 
 class SetupWritesTheScripts(unittest.TestCase):
-    def test_bash_reads_each_heredoc_as_extracted(self):
-        # The bodies sit inside $( ), where a parsing slip would change what
-        # setup.sh writes without any error: let bash itself evaluate them.
+    def test_bash_reads_the_unit_heredoc_as_extracted(self):
+        # The unit sits inside $( ), where a parsing slip would change what
+        # setup.sh writes without any error: let bash itself evaluate it.
         text = setup_extract.setup_text()
-        for variable, terminator, expected in (("FIX_WIFI_CONTENT", "FIXWIFI", FIX_WIFI),
-                                               ("WIFI_WATCHDOG_CONTENT", "WIFIWATCHDOG", WATCHDOG),
-                                               ("WIFI_WATCHDOG_UNIT_CONTENT", "WIFIWATCHDOGUNIT", UNIT)):
+        for variable, terminator, expected in (("WIFI_WATCHDOG_UNIT_CONTENT", "WIFIWATCHDOGUNIT", UNIT),):
             with self.subTest(variable=variable):
                 block = re.search(rf"(?ms)^{variable}=\$\(cat << '{terminator}'\n.*?^{terminator}\n\)\n", text)
                 self.assertIsNotNone(block)
@@ -66,15 +64,14 @@ class SetupWritesTheScripts(unittest.TestCase):
                 r = subprocess.run(["bash", "-n"], input=body, capture_output=True, text=True, timeout=30)
                 self.assertEqual(r.returncode, 0, r.stderr)
 
-    def test_installed_through_ensure_file_executable_and_enabled_for_all_users(self):
+    def test_installed_executable_and_enabled_for_all_users(self):
         text = setup_extract.setup_text()
         self.assertIn('FIX_WIFI_BIN="/usr/local/bin/fix-wifi"', text)
         self.assertIn('WIFI_WATCHDOG_BIN="/usr/local/bin/wifi-watchdog"', text)
         self.assertIn('WIFI_WATCHDOG_UNIT="/etc/systemd/user/wifi-watchdog.service"', text)
-        for path, body in (("$FIX_WIFI_BIN", "$FIX_WIFI_CONTENT"), ("$WIFI_WATCHDOG_BIN", "$WIFI_WATCHDOG_CONTENT"),
-                           ("$WIFI_WATCHDOG_UNIT", "$WIFI_WATCHDOG_UNIT_CONTENT")):
-            self.assertIn(f'ensure_file "{path}" "{body}" ', text)
-        self.assertIn('sudo chmod 755 "$FIX_WIFI_BIN" "$WIFI_WATCHDOG_BIN"', text)
+        for path in ("$FIX_WIFI_BIN", "$WIFI_WATCHDOG_BIN"):
+            self.assertIn(f'install_helper "{path}" ', text)
+        self.assertIn('ensure_file "$WIFI_WATCHDOG_UNIT" "$WIFI_WATCHDOG_UNIT_CONTENT" ', text)
         self.assertIn("sudo systemctl --global enable wifi-watchdog.service", text)
 
 
@@ -91,6 +88,7 @@ print_fail() { echo "fail: $1"; }
 print_warning() { echo "warning: $1"; }
 print_info() { echo "info: $1"; }
 ensure_file() { echo "$1" >> "$CALLS.files"; [ -n "$CHANGED" ] && return 0; return 1; }
+install_helper() { ensure_file "$@"; }
 sudo() { echo "sudo $*" >> "$CALLS"; [ "$1" = systemctl ] && [ -n "$GLOBAL_FAILS" ] && return 1; return 0; }
 systemctl() {
     echo "systemctl $*" >> "$CALLS"

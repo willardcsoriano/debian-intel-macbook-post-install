@@ -1,0 +1,215 @@
+#!/usr/bin/python3
+# Managed by debian-intel-macbook-post-install -- re-running setup.sh rewrites it.
+"""Per-app Mac keys: give keyd the bindings in ~/.config/keyd/app.conf for
+the app in front, and switch them when another app comes to the front.
+
+Started at login. It reacts only to the window manager's "active window
+changed" notice on the root window: never to title changes, and it never
+walks the window tree, so it stays idle while windows redraw. SIGUSR1
+applies the front app's keys again (keyd forgets them when it restarts).
+
+    mac-app-keys                 run
+    mac-app-keys --show CLASS    print the bindings for a window class
+"""
+import fcntl
+import fnmatch
+import os
+import re
+import select
+import shutil
+import signal
+import subprocess
+import sys
+
+CONFIG = os.path.expanduser("~/.config/keyd/app.conf")
+PIDFILE = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}",
+                       "mac-app-keys.pid")
+
+
+def log(message):
+    print(f"mac-app-keys: {message}", file=sys.stderr, flush=True)
+
+
+def normalize_class(wm_class):
+    """The section names app.conf uses: 'Xfce4-terminal' -> 'xfce4-terminal'."""
+    return re.sub(r"[^A-Za-z0-9]+", "-", wm_class).strip("-").lower()
+
+
+def parse_config(text):
+    """([(class pattern, [bindings])] in file order, [problems]). A
+    [class|title] section is skipped: matching titles would mean reacting to
+    every title change, which is what made keyd's own mapper fall behind."""
+    sections, problems, current, skipping = [], [], None, False
+    for n, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            name = line[1:-1].strip()
+            skipping = "|" in name
+            if skipping:
+                problems.append(f"line {n}: [{name}] matches a window title, which isn't supported; skipped")
+                current = None
+            else:
+                current = []
+                sections.append((name, current))
+        elif current is not None:
+            current.append(line)
+        elif not skipping:
+            problems.append(f"line {n}: binding outside a section; skipped")
+    return sections, problems
+
+
+def bindings_for(sections, app_class):
+    """Every matching section's bindings, in file order."""
+    found = []
+    for pattern, bindings in sections:
+        if fnmatch.fnmatchcase(app_class, pattern):
+            found.extend(bindings)
+    return found
+
+
+class Config:
+    """app.conf, read again whenever the file changes."""
+
+    def __init__(self, path):
+        self.path, self.stamp, self.sections = path, None, []
+
+    def current(self):
+        try:
+            st = os.stat(self.path)
+            stamp = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            stamp = None
+        if stamp != self.stamp:
+            self.stamp = stamp
+            self.sections = []
+            if stamp is None:
+                log(f"{self.path} not found: no per-app keys")
+            else:
+                with open(self.path, encoding="utf-8") as f:
+                    self.sections, problems = parse_config(f.read())
+                for p in problems:
+                    log(f"{self.path}: {p}")
+        return self.sections
+
+
+class Keyd:
+    """Applies bindings with `keyd bind`, skipping a call that would change
+    nothing. A failed call is retried at the next chance."""
+
+    def __init__(self, command):
+        self.command, self.applied = command, None
+
+    def apply(self, bindings, force=False):
+        bindings = tuple(bindings)
+        if bindings == self.applied and not force:
+            return True
+        try:
+            result = subprocess.run([*self.command, "bind", "reset", *bindings],
+                                    capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.TimeoutExpired) as err:
+            log(f"keyd bind: {err}")
+            self.applied = None
+            return False
+        if result.returncode != 0:
+            log(f"keyd bind: {(result.stderr or result.stdout).strip()}")
+            self.applied = None
+            return False
+        self.applied = bindings
+        return True
+
+
+def keyd_command():
+    """Debian names the binary keyd.rvaiya (keyd clashes with another package)."""
+    for name in ("keyd.rvaiya", "keyd"):
+        path = shutil.which(name)
+        if path:
+            return [path]
+    return None
+
+
+def take_lock(path):
+    """The pid file, locked for as long as this process runs; None when
+    another instance holds it."""
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    os.ftruncate(fd, 0)
+    os.write(fd, f"{os.getpid()}\n".encode())
+    return fd
+
+
+def run():
+    from Xlib import X, Xatom, display, error
+
+    command = keyd_command()
+    if command is None:
+        log("keyd is not installed")
+        return 1
+    if take_lock(PIDFILE) is None:
+        log("already running")
+        return 0
+    dpy = display.Display()
+    dpy.set_error_handler(lambda err, request: None)  # a window can vanish mid-query
+    root = dpy.screen().root
+    active = dpy.intern_atom("_NET_ACTIVE_WINDOW")
+    root.change_attributes(event_mask=X.PropertyChangeMask)
+
+    def front_class():
+        try:
+            prop = root.get_full_property(active, Xatom.WINDOW)
+            if not prop or not prop.value or not prop.value[0]:
+                return ""
+            wm_class = dpy.create_resource_object("window", prop.value[0]).get_wm_class()
+        except error.XError:
+            return ""
+        return normalize_class(wm_class[1]) if wm_class else ""
+
+    config, keyd = Config(CONFIG), Keyd(command)
+    wake_r, wake_w = os.pipe()
+    signal.signal(signal.SIGUSR1, lambda *_: os.write(wake_w, b"u"))
+    signal.signal(signal.SIGTERM, lambda *_: os.write(wake_w, b"t"))
+    signal.signal(signal.SIGINT, lambda *_: os.write(wake_w, b"t"))
+
+    changed, force = True, True
+    while True:
+        # Drain everything queued, then update once: a burst of focus
+        # changes costs one keyd call, not one per event.
+        while dpy.pending_events():
+            event = dpy.next_event()
+            if event.type == X.PropertyNotify and event.atom == active:
+                changed = True
+        if changed or force:
+            keyd.apply(bindings_for(config.current(), front_class()), force)
+            changed = force = False
+        if dpy.pending_events():
+            continue  # arrived while asking X for the class
+        ready, _, _ = select.select([dpy.fileno(), wake_r], [], [])
+        if wake_r in ready:
+            signals = os.read(wake_r, 64)
+            if b"t" in signals:
+                keyd.apply([])  # leave no app's keys behind
+                return 0
+            force = b"u" in signals
+
+
+def main(argv):
+    if len(argv) == 3 and argv[1] == "--show":
+        with open(CONFIG, encoding="utf-8") as f:
+            sections, problems = parse_config(f.read())
+        for p in problems:
+            log(p)
+        print("\n".join(bindings_for(sections, argv[2])))
+        return 0
+    if len(argv) == 1:
+        return run()
+    print(__doc__, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

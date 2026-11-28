@@ -1,0 +1,89 @@
+#!/usr/bin/python3
+# Managed by debian-intel-macbook-post-install -- re-running setup.sh rewrites it.
+"""Hide windows the way macOS does.
+
+    mac-hide app       Cmd+H: minimize every window of the front app
+    mac-hide others    Cmd+Option+H: minimize every window of the other apps
+    add --dry-run      print the window ids instead of minimizing them
+
+Only normal windows on the front window's desktop (or on all desktops) count.
+"""
+import re
+import subprocess
+import sys
+
+ALL_DESKTOPS = 0xFFFFFFFF
+
+
+def window_ids(xprop_output):
+    """Ids in an xprop WINDOW property, e.g. '..._NET_CLIENT_LIST(WINDOW): window id # 0x1, 0x2'."""
+    _, _, ids = xprop_output.partition("#")
+    return [int(x, 16) for x in re.findall(r"0x[0-9a-fA-F]+", ids)]
+
+
+def window_info(window_id, xprop_output):
+    props = {}
+    for line in xprop_output.splitlines():
+        name, sep, value = line.partition(" = ")
+        if sep:
+            props[name.split("(")[0]] = value.strip()
+    classes = re.findall(r'"((?:[^"\\]|\\.)*)"', props.get("WM_CLASS", ""))
+    desktop = props.get("_NET_WM_DESKTOP")
+    return {
+        "id": window_id,
+        # EWMH: a managed window without a type is a normal window
+        "normal": "_NET_WM_WINDOW_TYPE" not in props
+                  or "_NET_WM_WINDOW_TYPE_NORMAL" in props["_NET_WM_WINDOW_TYPE"],
+        "hidden": "_NET_WM_STATE_HIDDEN" in props.get("_NET_WM_STATE", ""),
+        "desktop": int(desktop) if desktop and desktop.isdigit() else None,
+        "wm_class": tuple(classes) or None,
+    }
+
+
+def to_hide(windows, active, mode):
+    """Ids to minimize. Nothing when the front window is not a normal window
+    (the desktop or a panel has focus)."""
+    front = next((w for w in windows if w["id"] == active), None)
+    if front is None or not front["normal"]:
+        return []
+    chosen = []
+    for w in windows:
+        if not w["normal"] or w["hidden"]:
+            continue
+        if w["desktop"] not in (front["desktop"], ALL_DESKTOPS):
+            continue
+        same_app = w["id"] == active or (front["wm_class"] is not None
+                                         and w["wm_class"] == front["wm_class"])
+        if same_app == (mode == "app"):
+            chosen.append(w["id"])
+    return chosen
+
+
+def xprop(*args):
+    return subprocess.run(["xprop", *args], capture_output=True, text=True, check=True).stdout
+
+
+def main(argv):
+    args = [a for a in argv[1:] if a != "--dry-run"]
+    if len(args) != 1 or args[0] not in ("app", "others"):
+        print(__doc__, file=sys.stderr)
+        return 2
+    active = (window_ids(xprop("-root", "_NET_ACTIVE_WINDOW")) or [0])[0]
+    windows = []
+    for wid in window_ids(xprop("-root", "_NET_CLIENT_LIST")):
+        try:
+            out = xprop("-id", hex(wid), "_NET_WM_WINDOW_TYPE", "_NET_WM_DESKTOP",
+                        "WM_CLASS", "_NET_WM_STATE")
+        except subprocess.CalledProcessError:
+            continue  # closed since the list was read
+        windows.append(window_info(wid, out))
+    for wid in to_hide(windows, active, args[0]):
+        if "--dry-run" in argv:
+            print(hex(wid))
+        else:
+            subprocess.run(["xdotool", "windowminimize", str(wid)], check=False)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
