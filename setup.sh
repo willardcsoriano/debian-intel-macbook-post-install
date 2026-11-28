@@ -2253,6 +2253,60 @@ if [ $? -ne 2 ] && ! sudo test -x "$MAC_QUIT" && ! sudo chmod 755 "$MAC_QUIT"; t
 fi
 xfconf_set -c xfce4-keyboard-shortcuts -p '/commands/custom/<Super><Shift>q' -s "$MAC_QUIT" --create -t string
 
+# Safety net for a modifier left held down by a synthetic key press (XTEST):
+# Cmd can't release it, since Cmd is a keyd layer and never sends Super, so
+# every letter stays a shortcut until logout. release-modifiers lifts every
+# held modifier through XTEST, the device such a press came from. It is bound
+# to Escape with Super (and Shift or Alt) held, so while Super is stuck, plain
+# Escape clears it.
+RELEASE_MODIFIERS="/usr/local/bin/release-modifiers"
+RELEASE_MODIFIERS_SCRIPT=$(cat << 'RELEASEMODS'
+#!/usr/bin/python3
+# Managed by debian-intel-macbook-post-install -- re-running setup.sh rewrites it.
+"""Release every modifier key the X server shows held down.
+
+    release-modifiers    Escape while Super is stuck (bound to Super+Escape)
+
+A key pressed through XTEST (xdotool and the like) and never released stays
+held until something releases it through XTEST too; the physical keyboard
+can't. Releasing a modifier that is not held changes nothing.
+"""
+import sys
+
+from Xlib import X, XK, display
+from Xlib.ext import xtest
+
+MODIFIERS = ("Super_L", "Super_R", "Shift_L", "Shift_R", "Control_L", "Control_R",
+             "Alt_L", "Alt_R", "Meta_L", "Meta_R", "Hyper_L", "Hyper_R", "ISO_Level3_Shift")
+
+
+def held(keymap, codes):
+    """The keycodes in codes that an XQueryKeymap bit vector shows down."""
+    return [c for c in codes if keymap[c // 8] & (1 << (c % 8))]
+
+
+def main():
+    d = display.Display()
+    codes = sorted({code for name in MODIFIERS
+                    for code, _ in d.keysym_to_keycodes(XK.string_to_keysym(name))})
+    for code in held(d.query_keymap(), codes):
+        xtest.fake_input(d, X.KeyRelease, code)
+    d.sync()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+RELEASEMODS
+)
+ensure_file "$RELEASE_MODIFIERS" "$RELEASE_MODIFIERS_SCRIPT" "Escape clears a stuck modifier (release-modifiers)"
+if [ $? -ne 2 ] && ! sudo test -x "$RELEASE_MODIFIERS" && ! sudo chmod 755 "$RELEASE_MODIFIERS"; then
+    print_fail "Escape clears a stuck modifier (release-modifiers not executable)"
+    FAILED+=("Escape clears a stuck modifier")
+fi
+for combo in '<Super>Escape' '<Super><Shift>Escape' '<Super><Alt>Escape' '<Super><Shift><Alt>Escape'; do
+    xfconf_set -c xfce4-keyboard-shortcuts -p "/commands/custom/$combo" -s "$RELEASE_MODIFIERS" --create -t string
+done
 
 # Window tiling and fill (Fn+Control+arrows and Fn+Control+F on a Mac): keyd
 # sends Super+Alt+arrow or Super+Alt+M, and xfwm4's own actions do the work.
