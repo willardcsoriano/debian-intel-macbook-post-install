@@ -23,6 +23,7 @@ def held(keymap, codes):
 
 
 def main():
+    XK.load_keysym_group("xkb")  # ISO_Level3_Shift (AltGr) is not loaded by default
     d = display.Display()
     codes = sorted({code for name in MODIFIERS
                     for code, _ in d.keysym_to_keycodes(XK.string_to_keysym(name))})

@@ -1557,7 +1557,7 @@ xfconf_set -c xfce4-keyboard-shortcuts -p '/commands/custom/<Super><Alt>h' -s "$
 # X server (modesetting driver) it exits 0 and leaves the gamma ramp as it was;
 # mac-shortcut reverses each lit display's ramp through RandR instead.
 install_pkg "unicode-data" "Unicode emoji list (for the emoji picker)" || true
-install_pkg "python3-xlib" "python3-xlib (Invert colors)" || true
+install_pkg "python3-xlib" "python3-xlib (Invert colors, emoji picker)" || true
 install_pkg "xclip" "xclip (copies the picked emoji)" || true
 MAC_SHORTCUT="/usr/local/bin/mac-shortcut"
 install_helper "$MAC_SHORTCUT" "Mac keys that run a command (mac-shortcut)" || true
