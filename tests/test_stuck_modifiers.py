@@ -1,7 +1,8 @@
 """Cmd+Q (#83) and the emoji picker (#86) must never leave a modifier held,
 and Escape must clear one that is. Runs mac-quit's key sending, the emoji
-picker and release-modifiers against a real X server (Xvfb), with keys pressed and released through XTEST the way keyd's
-shortcut and the user's fingers interleave with them.
+picker and release-modifiers against a real X server (Xvfb), with keys
+pressed and released through XTEST the way keyd's shortcut and the user's
+fingers interleave with them.
 
     python3 -m unittest discover -s tests -p test_stuck_modifiers.py
 
@@ -25,7 +26,7 @@ SHORTCUT_SOURCE = setup_extract.helper("mac-shortcut")
 RELEASE_SOURCE = setup_extract.helper("release-modifiers")
 QUIT = types.ModuleType("mac_quit")
 exec(compile(QUIT_SOURCE, "mac-quit", "exec"), QUIT.__dict__)
-WATCHED = ("Super_L", "Shift_L", "Control_L", "Alt_L")
+WATCHED = ("Super_L", "Shift_L", "Control_L", "Alt_L", "ISO_Level3_Shift")
 
 
 class XServer(unittest.TestCase):
@@ -65,6 +66,7 @@ class XServer(unittest.TestCase):
 
     def held(self):
         from Xlib import XK
+        XK.load_keysym_group("xkb")   # ISO_Level3_Shift (AltGr)
         keymap = self.d.query_keymap()
         return [n for n in WATCHED
                 if any(keymap[c // 8] & (1 << (c % 8)) for c, _ in self.d.keysym_to_keycodes(XK.string_to_keysym(n)))]
@@ -164,7 +166,7 @@ class EmojiPicker(XServer):
     """mac-shortcut emoji with the real xdotool. rofi and xclip are stubs:
     rofi picks at once, xclip keeps what it was given."""
 
-    CHORD = ("Super_L", "Shift_L", "Control_L", "Alt_L")
+    CHORD = ("Super_L", "Shift_L", "Control_L", "Alt_L", "ISO_Level3_Shift")
 
     def setUp(self):
         super().setUp()

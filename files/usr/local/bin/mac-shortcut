@@ -70,6 +70,7 @@ def modifiers_up():
     """Wait for every modifier to be up. False if one is still down after
     KEYS_UP_WAIT seconds."""
     from Xlib import XK, display
+    XK.load_keysym_group("xkb")  # ISO_Level3_Shift (AltGr) is not loaded by default
     d = display.Display()
     try:
         codes = {code for name in MODIFIERS
