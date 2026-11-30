@@ -1,7 +1,7 @@
 """mac-shortcut (emoji picker, Dock toggle, small volume steps, colour
-inversion), run against
-stub tools, and the hand-off from keyd to XFCE: every Super combo the keyd
-config sends must be a shortcut XFCE has.
+inversion), run against stub tools, and the hand-off from keyd to XFCE: every
+Super combo the keyd config sends must be a shortcut XFCE has. FullRun needs
+what test_stuck_modifiers.py needs: Xvfb, xdotool and python3-xlib.
 
     python3 -m unittest discover -s tests
 """
@@ -16,6 +16,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(__file__))
 import setup_extract  # noqa: E402
+from test_stuck_modifiers import XServer  # noqa: E402
 
 SOURCE = setup_extract.helper("mac-shortcut")
 MS = types.ModuleType("mac_shortcut")
@@ -75,11 +76,12 @@ class Volume(unittest.TestCase):
             MS.new_volume("Connection failure: Connection refused\n", 1)
 
 
-class FullRun(unittest.TestCase):
-    """The script as XFCE runs it, with gsettings, pactl, rofi, xclip and
-    xdotool stubbed: each stub logs its arguments."""
+class FullRun(XServer):
+    """The script as XFCE runs it, on a private X server (Xvfb), with
+    gsettings, pactl, rofi, xclip and xdotool stubbed: each stub logs its arguments."""
 
     def setUp(self):
+        super().setUp()
         self.dir = tempfile.mkdtemp()
         self.log = os.path.join(self.dir, "calls")
         stub = f'#!/bin/sh\necho "$(basename "$0") $*" >> "{self.log}"\n'
@@ -136,7 +138,7 @@ class FullRun(unittest.TestCase):
         result, calls = self.run_script("emoji")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("xclip -selection clipboard", calls)
-        self.assertEqual(calls[-1], "xdotool type --clearmodifiers -- 👋🏽")
+        self.assertEqual(calls[-1], "xdotool type -- 👋🏽")
 
     def test_emoji_closed_types_nothing(self):
         self.write("rofi.pick", "")
