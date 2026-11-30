@@ -310,6 +310,12 @@ class ReleaseModifiers(XServer):
         self.run_release()
         self.assertEqual(self.held(), [])
 
+    def test_clears_a_stuck_altgr(self):
+        self.xdotool("keydown", "ISO_Level3_Shift")
+        self.assertEqual(self.held(), ["ISO_Level3_Shift"])
+        self.run_release()
+        self.assertEqual(self.held(), [])
+
     def test_nothing_held_is_fine(self):
         self.run_release()
         self.assertEqual(self.held(), [])
