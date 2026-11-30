@@ -2,6 +2,15 @@
 
 Releases from v1.14.0 on are written here by release-please from the commit titles. Earlier releases are in the README's Version History and on the [GitHub Releases](https://github.com/willardcsoriano/debian-intel-macbook-post-install/releases) page.
 
+## [1.17.1](https://github.com/willardcsoriano/debian-intel-macbook-post-install/compare/v1.17.0...v1.17.1) (2026-11-30)
+
+
+### Bug Fixes
+
+* **keys:** let Escape release a stuck AltGr ([4889a7e](https://github.com/willardcsoriano/debian-intel-macbook-post-install/commit/4889a7e23bfe07d7f78af501318999e5cee61d75)), closes [#86](https://github.com/willardcsoriano/debian-intel-macbook-post-install/issues/86)
+* **keys:** type the picked emoji without restoring modifiers ([64d1f5d](https://github.com/willardcsoriano/debian-intel-macbook-post-install/commit/64d1f5d4dbed2c0aa6262798a28e867fad3b8dd8)), closes [#86](https://github.com/willardcsoriano/debian-intel-macbook-post-install/issues/86)
+* **keys:** wait for AltGr before typing the emoji ([449054b](https://github.com/willardcsoriano/debian-intel-macbook-post-install/commit/449054bb79ca13a9fe3c2e537e59cf9ebb37c9ba)), closes [#86](https://github.com/willardcsoriano/debian-intel-macbook-post-install/issues/86)
+
 ## [1.17.0](https://github.com/willardcsoriano/debian-intel-macbook-post-install/compare/v1.16.1...v1.17.0) (2026-11-28)
 
 
