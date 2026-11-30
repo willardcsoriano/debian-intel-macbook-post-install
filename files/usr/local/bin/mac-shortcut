@@ -14,11 +14,16 @@ import os
 import re
 import subprocess
 import sys
+import time
 
 EMOJI_TEST = "/usr/share/unicode/emoji/emoji-test.txt"
 PLANK = "net.launchpad.plank"
 DOCK_SCHEMA = "net.launchpad.plank.dock.settings:/net/launchpad/plank/docks/{}/"
 DOCK_DEFAULT_MODE = "'intelligent'"
+KEYS_UP_WAIT = 1.0  # seconds for held modifiers to come up before typing
+# Ctrl is included: Cmd held down is Ctrl, and would turn the emoji into a shortcut.
+MODIFIERS = ("Super_L", "Super_R", "Shift_L", "Shift_R", "Control_L", "Control_R",
+             "Alt_L", "Alt_R", "Meta_L", "Meta_R", "Hyper_L", "Hyper_R", "ISO_Level3_Shift")
 
 
 def emoji_entries(text):
@@ -61,6 +66,26 @@ def run(*cmd, **kw):
     return subprocess.run(cmd, capture_output=True, text=True, check=True, **kw).stdout
 
 
+def modifiers_up():
+    """Wait for every modifier to be up. False if one is still down after
+    KEYS_UP_WAIT seconds."""
+    from Xlib import XK, display
+    d = display.Display()
+    try:
+        codes = {code for name in MODIFIERS
+                 for code, _ in d.keysym_to_keycodes(XK.string_to_keysym(name))}
+        deadline = time.monotonic() + KEYS_UP_WAIT
+        while True:
+            keymap = d.query_keymap()
+            if not any(keymap[c // 8] & (1 << (c % 8)) for c in codes):
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.02)
+    finally:
+        d.close()
+
+
 def emoji():
     with open(EMOJI_TEST, encoding="utf-8") as f:
         entries = emoji_entries(f.read())
@@ -70,7 +95,13 @@ def emoji():
         return 0  # closed without choosing
     char = picked.stdout.split(" ", 1)[0].strip()
     subprocess.run(["xclip", "-selection", "clipboard"], input=char, text=True, check=False)
-    subprocess.run(["xdotool", "type", "--clearmodifiers", "--", char], check=False)
+    # Never xdotool's --clearmodifiers: it presses the modifiers it lifted
+    # again when it is done, and one let go meanwhile then stays held.
+    if not modifiers_up():
+        print("mac-shortcut: a modifier key is still down; the emoji is on the clipboard",
+              file=sys.stderr)
+        return 1
+    subprocess.run(["xdotool", "type", "--", char], check=False)
     return 0
 
 

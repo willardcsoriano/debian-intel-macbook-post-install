@@ -1,6 +1,6 @@
-"""Cmd+Q must never leave a modifier held (#83), and Escape must clear one
-that is. Runs mac-quit's key sending and release-modifiers against a real X
-server (Xvfb), with keys pressed and released through XTEST the way keyd's
+"""Cmd+Q (#83) and the emoji picker (#86) must never leave a modifier held,
+and Escape must clear one that is. Runs mac-quit's key sending, the emoji
+picker and release-modifiers against a real X server (Xvfb), with keys pressed and released through XTEST the way keyd's
 shortcut and the user's fingers interleave with them.
 
     python3 -m unittest discover -s tests -p test_stuck_modifiers.py
@@ -11,6 +11,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import types
@@ -20,6 +21,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 import setup_extract  # noqa: E402
 
 QUIT_SOURCE = setup_extract.helper("mac-quit")
+SHORTCUT_SOURCE = setup_extract.helper("mac-shortcut")
 RELEASE_SOURCE = setup_extract.helper("release-modifiers")
 QUIT = types.ModuleType("mac_quit")
 exec(compile(QUIT_SOURCE, "mac-quit", "exec"), QUIT.__dict__)
@@ -156,6 +158,82 @@ class MacQuitTypesCtrlQ(XServer):
         x.d.keysym_to_keycode = lambda keysym: 0
         self.assertFalse(x.send_ctrl_q(None))
         self.assertEqual(self.key_presses(), [])
+
+
+class EmojiPicker(XServer):
+    """mac-shortcut emoji with the real xdotool. rofi and xclip are stubs:
+    rofi picks at once, xclip keeps what it was given."""
+
+    CHORD = ("Super_L", "Shift_L", "Control_L", "Alt_L")
+
+    def setUp(self):
+        super().setUp()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+        self.copied = os.path.join(self.dir, "copied")
+        for name, body in (("rofi", "cat > /dev/null; echo '😀 grinning face'"),
+                           ("xclip", f"cat > '{self.copied}'")):
+            path = os.path.join(self.dir, name)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(f"#!/bin/sh\n{body}\n")
+            os.chmod(path, 0o755)
+
+    def start(self):
+        env = dict(os.environ, DISPLAY=self.display, PATH=self.dir + ":" + os.environ["PATH"])
+        p = subprocess.Popen([sys.executable, "-c", SHORTCUT_SOURCE, "emoji"], env=env,
+                             stderr=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: (p.poll() is None and p.kill(), p.wait(), p.stderr.close()))
+        return p
+
+    def wait_until_copied(self):
+        deadline = time.monotonic() + 10
+        while not (os.path.exists(self.copied) and os.path.getsize(self.copied)):
+            self.assertLess(time.monotonic(), deadline, "the emoji was never copied")
+            time.sleep(0.01)
+        with open(self.copied, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "😀")
+
+    def test_the_old_command_leaves_a_released_modifier_held(self):
+        # The instrument, as in TheHazard: what the picker used to run.
+        self.xdotool("keydown", "Super_L")
+        old = subprocess.Popen(["xdotool", "type", "--clearmodifiers", "--delay", "800", "--", "😀"],
+                               env=dict(os.environ, DISPLAY=self.display))
+        time.sleep(0.15)
+        self.xdotool("keyup", "Super_L")
+        old.wait(timeout=30)
+        self.assertEqual(self.held(), ["Super_L"])
+
+    def test_each_modifier_let_go_meanwhile_leaves_nothing_held(self):
+        self.focused_window()
+        for keys in [(k,) for k in self.CHORD] + [self.CHORD]:
+            with self.subTest(keys=keys):
+                if os.path.exists(self.copied):
+                    os.remove(self.copied)
+                self.xdotool("keydown", *keys)
+                self.key_presses()   # drop the modifiers' own presses
+                p = self.start()
+                self.wait_until_copied()
+                time.sleep(0.2)
+                self.xdotool("keyup", *keys)
+                _, err = p.communicate(timeout=30)
+                self.assertEqual((p.returncode, err), (0, ""))
+                self.assertEqual([state for _, state in self.key_presses()], [0],
+                                 "one key, typed with no modifier")
+                self.assertEqual(self.held(), [])
+
+    def test_a_modifier_that_stays_down_types_nothing(self):
+        self.focused_window()
+        self.xdotool("keydown", "Control_L")
+        self.key_presses()
+        p = self.start()
+        _, err = p.communicate(timeout=30)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("clipboard", err)
+        self.wait_until_copied()
+        self.assertEqual(self.key_presses(), [])
+        self.xdotool("keyup", "Control_L")
+        self.assertEqual(self.held(), [])
 
 
 class RealAdapter(XServer):
