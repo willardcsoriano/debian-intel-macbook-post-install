@@ -380,8 +380,11 @@ Anything the script installed can be removed with:
 The package names are listed in
 [What This Script Installs and Configures](#what-this-script-installs-and-configures).
 Earlier versions of this script installed gnome-terminal and the gedit text
-editor; if your machine has them, `sudo apt remove gnome-terminal gedit`
-clears them out.
+editor; if your machine has them, `sudo apt autoremove gnome-terminal gedit`
+clears them out. `autoremove` also takes the libraries that only they used,
+which plain `apt remove` leaves behind, and lists everything before it asks.
+If an earlier `apt remove` already took the apps, `sudo apt autoremove` on its
+own clears what they left.
 
 ### Keeping it up to date
 
@@ -548,7 +551,8 @@ updates — a warning with the `sudo apt full-upgrade` command to catch up later
   installed; the script makes it the default for Ctrl+Alt+T, Thunar's "Open
   Terminal Here" and the system-wide `x-terminal-emulator`. Earlier versions
   installed gnome-terminal before XFCE was in place; a machine that has it can
-  remove it with `sudo apt remove gnome-terminal`.
+  remove it, with the libraries only it used, by
+  `sudo apt autoremove gnome-terminal`.
 - Bracketed paste mode disabled system-wide so pasting commands into the
   terminal works without escape code artifacts
 
