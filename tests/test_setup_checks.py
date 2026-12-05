@@ -228,13 +228,20 @@ class UpowerTimePolicy(unittest.TestCase):
 
 
 class SleepConf(unittest.TestCase):
-    def test_hibernates_after_ten_minutes_of_s2idle(self):
+    """Issue #94: about 1 hibernate resume in 30 fails on this firmware, so
+    hibernate is the fallback, as on a Mac: 3 hours on battery, never on AC,
+    and systemd's own 5% battery floor."""
+
+    def lines(self):
         text = setup_extract.setup_text()
-        m = re.search(r"ensure_file /etc/systemd/sleep\.conf \\\n\s*\$'([^']*)'", text)
-        self.assertIsNotNone(m)
-        self.assertEqual(m.group(1).split("\\n"),
-                         ["[Sleep]", "AllowSuspendThenHibernate=yes", "HibernateDelaySec=10min",
-                          "MemorySleepMode=s2idle"])
+        m = re.findall(r"ensure_file /etc/systemd/sleep\.conf \\\n\s*\$'([^']*)'", text)
+        self.assertEqual(len(m), 1)
+        return m[0].split("\\n")
+
+    def test_the_file(self):
+        self.assertEqual(self.lines(),
+                         ["[Sleep]", "AllowSuspendThenHibernate=yes", "HibernateDelaySec=3h",
+                          "HibernateOnACPower=no", "MemorySleepMode=s2idle"])
 
 
 class SleepKeepsSessionsUnfrozen(unittest.TestCase):

@@ -787,11 +787,15 @@ means it survives kernel updates without any manual intervention.
 - xfce4-battery-plugin — battery level and charging status in taskbar
 - xfce4-power-manager — lid close triggers suspend and screen lock.
   Password required on wake.
-- Closing the lid suspends, then hibernates after 10 minutes
-  (`/etc/systemd/sleep.conf`). Suspend here is s2idle, since deep sleep never
-  resumes on these MacBooks, and s2idle still draws about 3 W: enough to
-  warm a closed laptop in a bag over half an hour. A short close resumes
-  instantly; a longer one resumes from disk, slower but with nothing lost.
+- Closing the lid keeps your session in memory, as a Mac does. On battery it
+  hibernates after 3 hours, or sooner if the battery reaches 5%; plugged in,
+  it never hibernates (`/etc/systemd/sleep.conf`). Hibernate is only the
+  fallback because on these MacBooks about 1 resume in 30 fails: the firmware
+  moves a page of its memory map, the kernel refuses the saved image, and the
+  laptop starts fresh. Suspend is s2idle, since deep sleep stopped waking
+  reliably on these MacBooks, and s2idle draws a few watts, so a laptop
+  closed in a bag stays warm. The details, and how to check each part yourself, are in
+  [docs/sleep-and-hibernate.md](docs/sleep-and-hibernate.md).
 - Sleep doesn't pause your whole session first. systemd's default is to
   freeze every user program before sleeping, and that can deadlock: an app
   in the middle of reading a file through the document portal can never be
