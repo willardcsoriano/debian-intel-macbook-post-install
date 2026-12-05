@@ -2,6 +2,13 @@
 
 Releases from v1.14.0 on are written here by release-please from the commit titles. Earlier releases are in the README's Version History and on the [GitHub Releases](https://github.com/willardcsoriano/debian-intel-macbook-post-install/releases) page.
 
+## [1.17.2](https://github.com/willardcsoriano/debian-intel-macbook-post-install/compare/v1.17.1...v1.17.2) (2026-12-05)
+
+
+### Bug Fixes
+
+* **power:** hibernate a closed lid only after 3 hours on battery ([3865550](https://github.com/willardcsoriano/debian-intel-macbook-post-install/commit/38655500240945d9b13478dc1d553540a755376d)), closes [#94](https://github.com/willardcsoriano/debian-intel-macbook-post-install/issues/94)
+
 ## [1.17.1](https://github.com/willardcsoriano/debian-intel-macbook-post-install/compare/v1.17.0...v1.17.1) (2026-11-30)
 
 
