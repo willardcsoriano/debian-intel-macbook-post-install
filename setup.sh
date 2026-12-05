@@ -32,7 +32,7 @@ done
 # /usr/local/bin/mac-quit). Run as `bash <(curl …/setup.sh)`, the script
 # arrives alone: download the same release and run its setup.sh instead.
 # release-please keeps SETUP_VERSION at the release this file belongs to.
-SETUP_VERSION="v1.17.1" # x-release-please-version
+SETUP_VERSION="v1.17.2" # x-release-please-version
 SETUP_REPO="willardcsoriano/debian-intel-macbook-post-install"
 # Found through the script's own path, symlinks followed. Run from a pipe it
 # has none (bash <(curl …) reads /dev/fd/N; curl | bash has no path at all).
