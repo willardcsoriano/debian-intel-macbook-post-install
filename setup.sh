@@ -2054,7 +2054,8 @@ print_ok "XFCE configured — lid handling delegated to logind"
 
 # kernel (suspend mechanism layer)
 # Intel MacBooks (Broadwell, e.g. MacBookAir7,2) default to deep/S3 suspend,
-# which enters fine but never resumes — the machine is dead on lid-open until a
+# which enters fine but stopped resuming reliably (on one MacBookAir7,2 the last
+# 4 of 42 tries in May 2026 failed) — the machine is dead on lid-open until a
 # hard power-off. Force s2idle (suspend-to-idle), which resumes reliably on this
 # firmware. See https://github.com/basecamp/omarchy/issues/1840
 if ! grub_has_s2idle /etc/default/grub; then
@@ -2071,14 +2072,16 @@ fi
 # MemorySleepMode=s2idle makes systemd write s2idle to /sys/power/mem_sleep on
 # every mem suspend, so the fix holds even before the next reboot / if GRUB is
 # regenerated without the param.
-# HibernateDelaySec: s2idle is not a deep sleep on these MacBooks. It draws
-# about 3 W (about 1.6 Wh lost over a 30-minute lid close on 2026-11-17, from
-# UPower's charge history), enough to make a closed laptop in a bag warm, so
-# it hibernates after 10 minutes rather than 30. A close shorter than that
-# still resumes instantly.
+# Hibernate is the fallback, as on a Mac, not the normal path: on these
+# MacBooks about 1 resume in 30 fails because the firmware's memory map moved
+# by a page, and the session is lost (docs/sleep-and-hibernate.md). So a closed
+# lid stays in s2idle for 3 hours on battery (macOS's standby delay) and never
+# hibernates on AC power. systemd still hibernates at 5% battery whatever the
+# delay, so the battery can't run flat with the session only in RAM. The cost:
+# s2idle draws a few watts, so a laptop closed in a bag stays warm for longer.
 ensure_file /etc/systemd/sleep.conf \
-    $'[Sleep]\nAllowSuspendThenHibernate=yes\nHibernateDelaySec=10min\nMemorySleepMode=s2idle' \
-    "systemd: s2idle suspend, then hibernate after 10 minutes" || true
+    $'[Sleep]\nAllowSuspendThenHibernate=yes\nHibernateDelaySec=3h\nHibernateOnACPower=no\nMemorySleepMode=s2idle' \
+    "systemd: s2idle suspend; hibernate after 3 hours on battery or at 5%" || true
 
 # Keep the user session unfrozen while the system sleeps (see
 # sleep_keeps_sessions_unfrozen): without this, one app waiting on the
@@ -2090,10 +2093,10 @@ fi
 # logind (lid policy layer)
 # logind now owns the lid (see logind-handle-lid-switch above). suspend-then-
 # hibernate = s2idle first for fast resume, then hibernate to swap after
-# HibernateDelaySec — so a long/overnight close can't drain the battery flat and
-# lose work. logind-initiated lid actions bypass polkit, so the hibernate-blocking
-# rule below does not interfere. Applies on next reboot (no logind restart, which
-# would kill the session).
+# HibernateDelaySec on battery, or at 5% battery: so a long close can't drain
+# the battery flat with the session only in RAM. logind-initiated lid actions
+# bypass polkit, so the hibernate-blocking rule below does not interfere.
+# Applies on next reboot (no logind restart, which would kill the session).
 LOGIND_LID_CONF=$(cat << 'EOF'
 [Login]
 HandleLidSwitch=suspend-then-hibernate
@@ -2119,11 +2122,11 @@ ensure_file /etc/polkit-1/rules.d/50-disable-hibernate.rules "$HIBERNATE_RULE" "
 # keyboard backlight (SMC-controlled peripheral layer)
 # The keyboard backlight is driven by applesmc on a separate power rail from
 # the display panel (intel_backlight). s2idle -- forced above because deep/S3
-# never resumes on this hardware -- keeps far more of the system powered than
-# a real S3 sleep would have, and this LED is one of the things that stays lit
-# as a result: nothing tells it to turn off. Install a sleep hook that forces
-# it to 0 before suspend and restores whatever level was set beforehand, on
-# resume (install_sleep_action runs it on every sleep).
+# stopped resuming reliably on this hardware -- keeps far more of the system
+# powered than a real S3 sleep would have, and this LED is one of the things
+# that stays lit as a result: nothing tells it to turn off. Install a sleep
+# hook that forces it to 0 before suspend and restores whatever level was set
+# beforehand, on resume (install_sleep_action runs it on every sleep).
 KBD_SUSPEND_HOOK=$(cat << 'EOF'
 #!/bin/sh
 # Force the SMC keyboard backlight off before suspend and restore it after.
