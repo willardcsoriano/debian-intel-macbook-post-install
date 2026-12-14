@@ -247,40 +247,43 @@ vscode_source_ok() {
 
 # Install a local VS Code extension made of nothing but the package.json
 # MANIFEST (keybindings, say), unless that exact manifest is already
-# installed. VS Code adds "__metadata" to package.json when it installs one,
-# so the check compares the JSON without it. Returns as ensure_file does:
-# 0 installed, 1 already current, 2 failed.
+# installed. One python3 call parses the manifest, packs the .vsix (a zip that
+# needs only extension/package.json) and prints publisher.name@version, the
+# form --list-extensions prints. It exits 0 when the installed copy matches
+# (VS Code adds "__metadata" to package.json, so that is left out of the
+# comparison), 10 when an install is needed and anything else on a bad
+# manifest. Returns as ensure_file does: 0 installed, 1 already current,
+# 2 failed.
 install_vscode_extension() {
-    local manifest=$1 label=$2 ref tmp ok=false
-    # publisher.name@version, the form --list-extensions --show-versions prints
-    if ! ref=$(python3 -I -c 'import json, sys
-m = json.loads(sys.argv[1])
-print("%s.%s@%s" % (m["publisher"], m["name"], m["version"]))' "$manifest" 2>>"$LOG_FILE"); then
-        print_fail "$label (bad manifest)"
-        FAILED+=("$label")
-        return 2
-    fi
-    if code --list-extensions --show-versions 2>/dev/null | grep -qixF "$ref" \
-        && python3 -I -c 'import json, sys
-want = json.loads(sys.argv[1])
-with open(sys.argv[2], encoding="utf-8") as f:
-    have = json.load(f)
+    local manifest=$1 label=$2 vsix ref rc=2
+    if vsix=$(mktemp --suffix=.vsix); then
+        ref=$(python3 -I -c 'import json, os, sys, zipfile
+manifest, extensions, vsix = sys.argv[1:]
+want = json.loads(manifest)
+ref = "%s.%s@%s" % (want["publisher"], want["name"], want["version"])
+with zipfile.ZipFile(vsix, "w") as z:
+    z.writestr("extension/package.json", manifest)
+print(ref)
+try:
+    with open(os.path.join(extensions, ref.replace("@", "-"), "package.json"), encoding="utf-8") as f:
+        have = json.load(f)
+except (OSError, ValueError):
+    sys.exit(10)
 have.pop("__metadata", None)
-sys.exit(have != want)' "$manifest" "$ACTUAL_HOME/.vscode/extensions/${ref/@/-}/package.json" 2>/dev/null; then
+sys.exit(0 if have == want else 10)' "$manifest" "$ACTUAL_HOME/.vscode/extensions" "$vsix" 2>>"$LOG_FILE")
+        rc=$?
+    fi
+    # The folder alone isn't enough: VS Code may have uninstalled it
+    if [ "$rc" -eq 0 ] && code --list-extensions --show-versions 2>/dev/null | grep -qixF "$ref"; then
+        rm -f "$vsix"
         print_skip "$label"
         return 1
     fi
-    if tmp=$(mktemp -d); then
-        # A .vsix is a zip; VS Code needs only extension/package.json in it
-        python3 -I -c 'import sys, zipfile
-with zipfile.ZipFile(sys.argv[2], "w") as z:
-    z.writestr("extension/package.json", sys.argv[1])' "$manifest" "$tmp/ext.vsix" 2>>"$LOG_FILE" \
-            && code --install-extension "$tmp/ext.vsix" --force >>"$LOG_FILE" 2>&1 \
-            && ok=true
-        rm -f "$tmp/ext.vsix"
-        rmdir "$tmp"
+    if [ "$rc" -eq 0 ] || [ "$rc" -eq 10 ]; then
+        code --install-extension "$vsix" --force >>"$LOG_FILE" 2>&1 && rc=0 || rc=2
     fi
-    if $ok; then
+    rm -f "$vsix"
+    if [ "$rc" -eq 0 ]; then
         print_ok "$label"
         return 0
     fi

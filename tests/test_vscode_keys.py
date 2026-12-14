@@ -7,28 +7,27 @@ a stub `code` that installs the way VS Code does.
 
     python3 -m unittest discover -s tests -p test_vscode_keys.py
 """
+import functools
 import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
-import types
 import unittest
-import zipfile
 
 sys.path.insert(0, os.path.dirname(__file__))
 import setup_extract  # noqa: E402
+from test_apple_shortcuts import APPS, CONF  # noqa: E402
+from test_mac_app_keys import AK  # noqa: E402
 from test_setup_checks import PRELUDE, function  # noqa: E402
-
-AK = types.ModuleType("mac_app_keys")
-exec(compile(setup_extract.helper("mac-app-keys"), "mac-app-keys", "exec"), AK.__dict__)
 
 # VS Code's WM_CLASS class, as xprop reports it for VS Code 1.150
 VSCODE_CLASS = "com.microsoft.VSCode"
 KEYD_TO_VSCODE = {"C": "ctrl", "S": "shift", "A": "alt", "M": "meta"}
 
 
+@functools.cache
 def manifest_text():
     return setup_extract.heredoc(r"^read -r -d '' VSCODE_MAC_KEYS << 'VSCODEKEYS'$", "VSCODEKEYS")
 
@@ -47,27 +46,9 @@ def vscode_key(keyd_sequence):
     return "+".join([KEYD_TO_VSCODE[m] for m in mods] + [key])
 
 
-def keyd_section(name):
-    """{key: action} for one [section] of the default.conf setup.sh writes."""
-    found, current = {}, None
-    for raw in setup_extract.keyd_config().splitlines():
-        line = raw.strip()
-        if line.startswith("["):
-            current = line
-        elif current == f"[{name}]" and "=" in line and not line.startswith("#"):
-            key, _, action = line.partition("=")
-            found[key.strip()] = action.strip()
-    return found
-
-
 def vscode_app_keys():
-    sections, problems = AK.parse_config(setup_extract.app_conf())
-    assert not problems, problems
-    found = {}
-    for line in AK.bindings_for(sections, AK.normalize_class(VSCODE_CLASS)):
-        key, _, action = line.partition("=")
-        found[key.strip()] = action.strip()
-    return found
+    """app.conf's bindings for the section mac-app-keys picks for VS Code."""
+    return APPS[AK.normalize_class(VSCODE_CLASS)]
 
 
 class Manifest(unittest.TestCase):
@@ -111,23 +92,23 @@ class Chain(unittest.TestCase):
 
     def test_cmd_backslash_reaches_the_extension_as_ctrl(self):
         # Unbound in the Cmd layer and in app.conf, so the layer's Ctrl applies
-        self.assertNotIn("backslash", keyd_section("cmd:C"))
+        self.assertNotIn("backslash", CONF["cmd"])
         self.assertNotIn("cmd.backslash", vscode_app_keys())
         self.assertEqual(len(bindings("ctrl+\\")), 1)
 
     def test_screenshot_keys_are_unchanged(self):
-        shots = keyd_section("cmd+shift")
+        shots = CONF["cmd+shift"]
         self.assertEqual(shots["4"], "C-A-s")
         self.assertEqual(shots["5"], "C-A-s")
         self.assertNotIn("cmd+shift.5", vscode_app_keys())
 
     def test_option_backspace_is_still_word_delete(self):
         # VS Code's terminal turns Ctrl+Backspace into ^W itself
-        self.assertEqual(keyd_section("option")["backspace"], "C-backspace")
+        self.assertEqual(CONF["option"]["backspace"], "C-backspace")
         self.assertNotIn("option.backspace", vscode_app_keys())
 
     def test_other_apps_keep_their_cmd_backspace(self):
-        self.assertEqual(keyd_section("cmd:C")["backspace"], "macro(S-home delete)")
+        self.assertEqual(CONF["cmd"]["backspace"], "macro(S-home delete)")
         sections, _ = AK.parse_config(setup_extract.app_conf())
         term = AK.bindings_for(sections, "xfce4-terminal")
         self.assertIn("cmd.backspace = C-u", term)
@@ -151,16 +132,16 @@ elif "--install-extension" in sys.argv:
         sys.exit(1)
     vsix = sys.argv[sys.argv.index("--install-extension") + 1]
     with zipfile.ZipFile(vsix) as z:
-        m = json.loads(z.read("extension/package.json"))
+        packed = z.read("extension/package.json")
+    with open(os.path.join(home, "vsix-content"), "wb") as f:
+        f.write(packed)
+    m = json.loads(packed)
     ref = "%s.%s@%s" % (m["publisher"], m["name"], m["version"])
     d = os.path.join(exts, ref.replace("@", "-"))
     os.makedirs(d, exist_ok=True)
     m["__metadata"] = {"installedTimestamp": 1, "size": 1}
     with open(os.path.join(d, "package.json"), "w") as f:
         json.dump(m, f, indent="\t")
-    with open(os.path.join(home, "vsix-content"), "wb") as f:
-        with zipfile.ZipFile(vsix) as z:
-            f.write(z.read("extension/package.json"))
     with open(listing, "w") as f:
         f.write(ref + "\n")
 '''
@@ -186,7 +167,9 @@ class InstallVscodeExtension(unittest.TestCase):
         script = (PRELUDE + function("install_vscode_extension")
                   + 'ACTUAL_HOME=$HOME\n'
                   + 'install_vscode_extension "$1" label; echo "rc=$? failed=${#FAILED[@]}"')
-        r = subprocess.run(["bash", "-c", script, "_", manifest or self.manifest],
+        if manifest is None:
+            manifest = self.manifest
+        r = subprocess.run(["bash", "-c", script, "_", manifest],
                            capture_output=True, text=True, timeout=60,
                            env={**os.environ, "HOME": self.home,
                                 "PATH": self.bin + os.pathsep + os.environ["PATH"], **env})
@@ -240,9 +223,9 @@ class InstallVscodeExtension(unittest.TestCase):
         self.assertIn("rc=2 failed=1", out)
 
     def test_bad_manifest_fails_without_calling_code(self):
-        for bad in ("{not json", '{"name": "x"}', ""):
+        for bad in ("{not json", '{"name": "x"}', "[]", ""):
             with self.subTest(bad=bad):
-                out = self.install(manifest=bad or " ")
+                out = self.install(manifest=bad)
                 self.assertIn("rc=2 failed=1", out)
         self.assertEqual(self.installs(), 0)
 

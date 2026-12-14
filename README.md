@@ -763,8 +763,9 @@ terminal while the terminal has focus (the editor keeps Cmd+\ as split
 editor). Cmd+Shift+5 stays the screenshot key. Option+Backspace deletes the
 previous word in both, with no extension needed. The extension holds only
 keybindings and never touches your `keybindings.json`, so a binding you add
-there still wins; disable it in the Extensions view to turn these off. VS Code
-picks it up after a restart.
+there still wins. keyd sends Super+Backspace for Cmd+Backspace in VS Code and
+the extension gives it meaning, so with the extension disabled Cmd+Backspace
+does nothing there. VS Code picks it up after a restart.
 
 ### MacBook Touchpad Resume Fix
 The bcm5974 trackpad re-enumerates as a USB device every time the lid opens
