@@ -755,6 +755,17 @@ which Cmd+Tab sends everywhere (in effect once every terminal window has been
 closed). GNOME Terminal, which earlier versions installed, gets no Mac keys:
 remove it (see above).
 
+**In VS Code** the terminal and the editor share one window, so keyd can't
+tell them apart. A small local extension, "Mac keys", picks the key by focus
+the way macOS VS Code does: Cmd+Backspace deletes to the start of the line
+(Ctrl+U in the terminal, Delete All Left in the editor), and Cmd+\ splits the
+terminal while the terminal has focus (the editor keeps Cmd+\ as split
+editor). Cmd+Shift+5 stays the screenshot key. Option+Backspace deletes the
+previous word in both, with no extension needed. The extension holds only
+keybindings and never touches your `keybindings.json`, so a binding you add
+there still wins; disable it in the Extensions view to turn these off. VS Code
+picks it up after a restart.
+
 ### MacBook Touchpad Resume Fix
 The bcm5974 trackpad re-enumerates as a USB device every time the lid opens
 after suspend. When it reconnects, XFCE's settings daemon (xfsettingsd) replays
