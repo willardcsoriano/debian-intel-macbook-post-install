@@ -660,11 +660,14 @@ main modifier on Linux. Any shortcut an app lists as Ctrl+key also works as
 Cmd+key.
 
 **How it works.** Cmd is a held keyd *layer* that behaves as Ctrl, with
-macOS-specific overrides on top. Left Option is a layer that never sends Alt
-by itself: its keys (word jump, word delete, the app switcher) are explicit,
-because a layer that holds Alt lets apps see the Alt press, and Option+Right
-opened the File menu. Right Option stays plain Alt (Alt+F4, Alt+drag, AltGr
-layouts). The control key does what it does on macOS, and stays Ctrl for
+macOS-specific overrides on top. Left and Right Option are the same layer, which
+never sends Alt by itself: its keys (word jump, word delete, the app switcher)
+are explicit, because a layer that holds Alt lets apps see the Alt press, and
+Option+Right opened the File menu. As on a Mac, no raw Alt key remains: close a
+window or quit an app with Cmd+W / Cmd+Q (not Alt+F4), move a window by dragging
+its title bar, and open the menu bar with Fn+Control+F2. A keyboard layout that
+relies on AltGr (for example to type some accented or symbol characters) loses
+it, because Right Option no longer sends it. The control key does what it does on macOS, and stays Ctrl for
 everything else, so Ctrl+C stops a terminal program. keyd only sends keys:
 anything that starts a program (F3, Cmd+Shift+3) is a shortcut XFCE runs as
 you, never as root. Versions before this one wrote the Cmd combinations as keyd

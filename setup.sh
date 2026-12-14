@@ -1297,10 +1297,11 @@ install_pkg "python3-xlib" "python3-xlib (lets the terminal get its own Mac keys
 #   works as Cmd+<key>, plus macOS overrides (Cmd+arrows, Cmd+H, ...). Earlier
 #   versions wrote "meta+left = home" in [main], which keyd reads as a 50 ms
 #   *chord*, so Cmd+Space and Cmd+arrows never worked.
-# - Left Option is a layer that never sends Alt itself: one that holds Alt
-#   (option:A) lets apps see the Alt press, and Option+Right opened the File
-#   menu. Its keys are explicit bindings; Right Option stays plain Alt for
-#   Alt+F4, Alt+drag and the like.
+# - Both Option keys are the same layer that never sends Alt itself: one that
+#   holds Alt (option:A) lets apps see the Alt press, and Option+Right opened
+#   the File menu. Its keys are explicit bindings. No raw Alt key remains, as on
+#   a Mac: Cmd+W / Cmd+Q close, dragging the title bar moves a window, and
+#   Fn+Control+F2 opens the menu bar. A layout that needs AltGr loses it.
 # - control does what it does on macOS (text-field keys, Mission Control,
 #   desktops); everything else stays Ctrl, so Ctrl+C still stops a program.
 # - keyd only emits keys. Anything that launches a program (F3, screenshots)
@@ -1326,8 +1327,9 @@ sudo tee "$KEYD_CONF" > /dev/null << EOF
 [main]
 # Cmd: a Ctrl layer with macOS overrides
 meta = layer(cmd)
-# Left Option: word keys and the app switcher (see above)
+# Both Option keys: word keys and the app switcher (see above)
 leftalt = layer(option)
+rightalt = layer(option)
 # Fn (Globe)
 fn = layer(globe)
 
@@ -2332,7 +2334,7 @@ cat > "$GUIDE_DIR/KEYBOARD SHORTCUTS.txt" << 'SHORTCUTS'
 Keys work as on macOS Monterey, with one exception:
 Cmd+Tab moves to the next tab and Option+Tab switches
 apps. Any shortcut an app lists as Ctrl+<key> also
-works as Cmd+<key>. Right Option is plain Alt.
+works as Cmd+<key>. Both Option keys are the same.
 
 ───────────────────────────────────────────────────────
   GENERAL (works in most apps)
