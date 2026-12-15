@@ -131,7 +131,7 @@ Text	Command-I	Italic	native	-cmd.i	Ctrl+I (Get Info in Files)
 Text	Command-K	Add a link	native	-cmd.k	Ctrl+K
 Text	Command-U	Underline	native	-cmd.u	Ctrl+U
 Text	Command-T	Fonts window	no-equivalent		Cmd+T is New Tab
-Text	Command-D	Desktop folder in Open/Save dialogs	no-equivalent		a dialog has its app's window class, so Cmd+D can't mean Desktop only there; GTK's own key is Alt+D, which no Option key sends
+Text	Command-D	Desktop folder in Open/Save dialogs	no-equivalent		a dialog has its app's window class, so Cmd+D can't mean Desktop only there; GTK's own key is Alt+D: Fn+Option+D
 Text	Control-Command-D	Look up a word	no-equivalent		no dictionary lookup on this desktop
 Text	Shift-Command-Colon	Spelling and Grammar	partial	+libreoffice*:cmd+shift.semicolon	LibreOffice's Spelling (F7); other apps differ
 Text	Command-Semicolon	Find misspelled words	partial	+libreoffice*:cmd.semicolon	LibreOffice's Spelling (F7)

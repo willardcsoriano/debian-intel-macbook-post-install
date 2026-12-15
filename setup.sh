@@ -1299,9 +1299,11 @@ install_pkg "python3-xlib" "python3-xlib (lets the terminal get its own Mac keys
 #   *chord*, so Cmd+Space and Cmd+arrows never worked.
 # - Both Option keys are the same layer that never sends Alt itself: one that
 #   holds Alt (option:A) lets apps see the Alt press, and Option+Right opened
-#   the File menu. Its keys are explicit bindings. No raw Alt key remains, as on
-#   a Mac: Cmd+W / Cmd+Q close, dragging the title bar moves a window, and
-#   Fn+Control+F2 opens the menu bar. A layout that needs AltGr loses it.
+#   the File menu. Its keys are explicit bindings. A Mac has no Alt key: Cmd+W /
+#   Cmd+Q close, dragging the title bar moves a window, and Fn+Control+F2 opens
+#   the menu bar. For the rare Linux key that wants a real Alt (the shell's
+#   Alt+., a GTK dialog's Alt+D), Fn+Option is Alt. A layout that needs AltGr
+#   loses it.
 # - control does what it does on macOS (text-field keys, Mission Control,
 #   desktops); everything else stays Ctrl, so Ctrl+C still stops a program.
 # - keyd only emits keys. Anything that launches a program (F3, screenshots)
@@ -1493,6 +1495,9 @@ v = C-S-v
 [globe]
 # Fn+H: show the desktop. Fn+E: emoji. Fn+A: show or hide the Dock
 h = C-A-d
+# Fn+Option: a real Alt, for Linux keys that need one (the Option keys send none)
+leftalt = layer(alt)
+rightalt = layer(alt)
 e = M-A-e
 a = M-A-d
 
@@ -2334,7 +2339,8 @@ cat > "$GUIDE_DIR/KEYBOARD SHORTCUTS.txt" << 'SHORTCUTS'
 Keys work as on macOS Monterey, with one exception:
 Cmd+Tab moves to the next tab and Option+Tab switches
 apps. Any shortcut an app lists as Ctrl+<key> also
-works as Cmd+<key>. Both Option keys are the same.
+works as Cmd+<key>. Both Option keys are the same;
+Fn+Option is Alt, for Linux keys that need one.
 
 ───────────────────────────────────────────────────────
   GENERAL (works in most apps)

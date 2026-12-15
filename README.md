@@ -663,9 +663,11 @@ Cmd+key.
 macOS-specific overrides on top. Left and Right Option are the same layer, which
 never sends Alt by itself: its keys (word jump, word delete, the app switcher)
 are explicit, because a layer that holds Alt lets apps see the Alt press, and
-Option+Right opened the File menu. As on a Mac, no raw Alt key remains: close a
+Option+Right opened the File menu. As on a Mac, Option is not Alt: close a
 window or quit an app with Cmd+W / Cmd+Q (not Alt+F4), move a window by dragging
-its title bar, and open the menu bar with Fn+Control+F2. A keyboard layout that
+its title bar, and open the menu bar with Fn+Control+F2. For the rare Linux key
+that needs a real Alt, such as the shell's Alt+. (last argument) or Alt+D in a
+GTK file dialog, hold Fn with either Option key: **Fn+Option is Alt**. A keyboard layout that
 relies on AltGr (for example to type some accented or symbol characters) loses
 it, because Right Option no longer sends it. The control key does what it does on macOS, and stays Ctrl for
 everything else, so Ctrl+C stops a terminal program. keyd only sends keys:
