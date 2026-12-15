@@ -96,11 +96,21 @@ class Chain(unittest.TestCase):
         self.assertNotIn("cmd.backslash", vscode_app_keys())
         self.assertEqual(len(bindings("ctrl+\\")), 1)
 
-    def test_screenshot_keys_are_unchanged(self):
-        shots = CONF["cmd+shift"]
-        self.assertEqual(shots["4"], "C-A-s")
-        self.assertEqual(shots["5"], "C-A-s")
-        self.assertNotIn("cmd+shift.5", vscode_app_keys())
+    def test_cmd_shift_5_splits_the_terminal_and_vscode_keeps_a_screenshot_key(self):
+        # The README's clash rule: the app's own key wins only while the system
+        # action keeps another key in that app.
+        self.assertEqual(vscode_app_keys().get("cmd+shift.5"), "C-S-5")  # VS Code's split-terminal key
+        self.assertEqual(CONF["cmd+shift"]["4"], "C-A-s")
+        self.assertEqual(CONF["cmd+option"]["s"], "C-A-s")
+        self.assertNotIn("cmd+shift.4", vscode_app_keys())
+        self.assertNotIn("cmd+option.s", vscode_app_keys())
+
+    def test_cmd_shift_5_is_still_the_screenshot_everywhere_else(self):
+        self.assertEqual(CONF["cmd+shift"]["5"], "C-A-s")
+        sections, _ = AK.parse_config(setup_extract.app_conf())
+        for app in ("xfce4-terminal", "thunar", "chromium", "firefox-esr", "libreoffice-writer"):
+            with self.subTest(app=app):
+                self.assertNotIn("cmd+shift.5 =", "\n".join(AK.bindings_for(sections, app)))
 
     def test_option_backspace_is_still_word_delete(self):
         # VS Code's terminal turns Ctrl+Backspace into ^W itself

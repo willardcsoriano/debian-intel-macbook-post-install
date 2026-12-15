@@ -1822,6 +1822,9 @@ cmd.rightbrace = A-right
 # terminal from the editor (one window), so send Super+Backspace and let the
 # Mac keys extension below choose by focus.
 cmd.backspace = M-backspace
+# Cmd+Shift+5: VS Code's own split-terminal key wins over the screenshot here
+# (the README's rule for clashes); Cmd+Shift+4 and Cmd+Option+S still shoot.
+cmd+shift.5 = C-S-5
 APPCONF
     } > "$KAM_CONF"
     print_ok "Terminal Mac keys written to ~/.config/keyd/app.conf"
@@ -1834,7 +1837,8 @@ fi
 # - Super+Backspace (Cmd+Backspace, from app.conf above): the terminal gets
 #   Ctrl+U, the editor Delete All Left, as macOS VS Code does.
 # - Ctrl+\ (Cmd+\): splits the terminal, its macOS key. The editor keeps Ctrl+\
-#   (split editor). Cmd+Shift+5 stays the screenshot key.
+#   (split editor). Cmd+Shift+5 (Ctrl+Shift+5 from app.conf) is VS Code's own
+#   split-terminal key and needs nothing here.
 # Option+Backspace needs nothing: it sends Ctrl+Backspace, which VS Code's
 # terminal already turns into the shell's word delete.
 read -r -d '' VSCODE_MAC_KEYS << 'VSCODEKEYS'
