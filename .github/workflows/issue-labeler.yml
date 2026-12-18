@@ -13,4 +13,4 @@ permissions:
 
 jobs:
   label:
-    uses: willardcsoriano/.github/.github/workflows/label-issues.yml@v1.1.0
+    uses: willardcsoriano/.github/.github/workflows/label-issues.yml@v1.4.0
