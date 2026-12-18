@@ -14,4 +14,4 @@ permissions:
 
 jobs:
   lint:
-    uses: willardcsoriano/.github/.github/workflows/lint-review.yml@v1.1.0
+    uses: willardcsoriano/.github/.github/workflows/lint-review.yml@v1.4.0

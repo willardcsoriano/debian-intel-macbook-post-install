@@ -1,0 +1,9 @@
+version: 2
+updates:
+  # Keeps every `uses:` in .github/workflows current, including the shared
+  # reusable workflows from willardcsoriano/.github, which are pinned to a
+  # release tag and otherwise never move.
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
