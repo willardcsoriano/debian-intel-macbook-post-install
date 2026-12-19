@@ -245,6 +245,53 @@ vscode_source_ok() {
     [ -n "$keyring" ] && gpg --show-keys "$keyring" > /dev/null 2>&1
 }
 
+# Install a local VS Code extension made of nothing but the package.json
+# MANIFEST (keybindings, say), unless that exact manifest is already
+# installed. One python3 call parses the manifest, packs the .vsix (a zip that
+# needs only extension/package.json) and prints publisher.name@version, the
+# form --list-extensions prints. It exits 0 when the installed copy matches
+# (VS Code adds "__metadata" to package.json, so that is left out of the
+# comparison), 10 when an install is needed and anything else on a bad
+# manifest. Returns as ensure_file does: 0 installed, 1 already current,
+# 2 failed.
+install_vscode_extension() {
+    local manifest=$1 label=$2 vsix ref rc=2
+    if vsix=$(mktemp --suffix=.vsix); then
+        ref=$(python3 -I -c 'import json, os, sys, zipfile
+manifest, extensions, vsix = sys.argv[1:]
+want = json.loads(manifest)
+ref = "%s.%s@%s" % (want["publisher"], want["name"], want["version"])
+with zipfile.ZipFile(vsix, "w") as z:
+    z.writestr("extension/package.json", manifest)
+print(ref)
+try:
+    with open(os.path.join(extensions, ref.replace("@", "-"), "package.json"), encoding="utf-8") as f:
+        have = json.load(f)
+except (OSError, ValueError):
+    sys.exit(10)
+have.pop("__metadata", None)
+sys.exit(0 if have == want else 10)' "$manifest" "$ACTUAL_HOME/.vscode/extensions" "$vsix" 2>>"$LOG_FILE")
+        rc=$?
+    fi
+    # The folder alone isn't enough: VS Code may have uninstalled it
+    if [ "$rc" -eq 0 ] && code --list-extensions --show-versions 2>/dev/null | grep -qixF "$ref"; then
+        rm -f "$vsix"
+        print_skip "$label"
+        return 1
+    fi
+    if [ "$rc" -eq 0 ] || [ "$rc" -eq 10 ]; then
+        code --install-extension "$vsix" --force >>"$LOG_FILE" 2>&1 && rc=0 || rc=2
+    fi
+    rm -f "$vsix"
+    if [ "$rc" -eq 0 ]; then
+        print_ok "$label"
+        return 0
+    fi
+    print_fail "$label"
+    FAILED+=("$label")
+    return 2
+}
+
 # s2idle is on GRUB's active default kernel command line (not a comment,
 # not another variable).
 grub_has_s2idle() {
@@ -1768,9 +1815,55 @@ cmd.rightbrace = A-right
 [firefox*]
 cmd.leftbrace = A-left
 cmd.rightbrace = A-right
+
+[com-microsoft-vscode]
+# Cmd+Backspace: delete to the start of the line. The global Shift+Home,
+# Delete deletes one character in VS Code's terminal, and keyd can't tell the
+# terminal from the editor (one window), so send Super+Backspace and let the
+# Mac keys extension below choose by focus.
+cmd.backspace = M-backspace
+# Cmd+Shift+5: VS Code's own split-terminal key wins over the screenshot here
+# (the README's rule for clashes); Cmd+Shift+4 and Cmd+Option+S still shoot.
+cmd+shift.5 = C-S-5
 APPCONF
     } > "$KAM_CONF"
     print_ok "Terminal Mac keys written to ~/.config/keyd/app.conf"
+fi
+
+# VS Code: the Mac keys that depend on whether the terminal or the editor has
+# focus, which only VS Code knows. They ship as a small local extension rather
+# than lines in ~/.config/Code/User/keybindings.json, so your own keybindings
+# file is never touched and anything you bind there still wins.
+# - Super+Backspace (Cmd+Backspace, from app.conf above): the terminal gets
+#   Ctrl+U, the editor Delete All Left, as macOS VS Code does.
+# - Ctrl+\ (Cmd+\): splits the terminal, its macOS key. The editor keeps Ctrl+\
+#   (split editor). Cmd+Shift+5 (Ctrl+Shift+5 from app.conf) is VS Code's own
+#   split-terminal key and needs nothing here.
+# Option+Backspace needs nothing: it sends Ctrl+Backspace, which VS Code's
+# terminal already turns into the shell's word delete.
+read -r -d '' VSCODE_MAC_KEYS << 'VSCODEKEYS'
+{
+  "name": "mac-keys",
+  "displayName": "Mac keys (debian-intel-macbook-post-install)",
+  "description": "Cmd+Backspace and Cmd+\\ in the terminal and editor, as on macOS",
+  "publisher": "debian-intel-macbook-post-install",
+  "version": "1.0.0",
+  "engines": {"vscode": "^1.60.0"},
+  "categories": ["Keymaps"],
+  "contributes": {
+    "keybindings": [
+      {"key": "meta+backspace", "command": "deleteAllLeft", "when": "textInputFocus && !terminalFocus"},
+      {"key": "meta+backspace", "command": "workbench.action.terminal.sendSequence", "args": {"text": "\u0015"}, "when": "terminalFocus"},
+      {"key": "ctrl+\\", "command": "workbench.action.terminal.split", "when": "terminalFocus"}
+    ]
+  }
+}
+VSCODEKEYS
+if command -v code &>/dev/null; then
+    install_vscode_extension "$VSCODE_MAC_KEYS" "VS Code Mac keys" || true
+else
+    print_skip "VS Code Mac keys (VS Code not installed)"
+    SKIPPED+=("VS Code Mac keys")
 fi
 
 # Give GTK app actions keys in an accels.scm file, one "action|accel" line each

@@ -659,6 +659,13 @@ and Option+Tab switches apps**, matching how Mac users reach for Cmd as their
 main modifier on Linux. Any shortcut an app lists as Ctrl+key also works as
 Cmd+key.
 
+**When an app's key clashes with a system key.** On a Mac the system key
+always wins. Here the app wins inside that app when both hold: the key is the
+app's own built-in shortcut (the one its macOS version uses too), and the
+system action keeps another key in that app. Otherwise the system key wins,
+as on a Mac. VS Code is the first case: Cmd+Shift+5 splits its terminal (see
+"In VS Code" below), and screenshots there use Cmd+Shift+4 or Cmd+Option+S.
+
 **How it works.** Cmd is a held keyd *layer* that behaves as Ctrl, with
 macOS-specific overrides on top. Left Option is a layer that never sends Alt
 by itself: its keys (word jump, word delete, the app switcher) are explicit,
@@ -754,6 +761,20 @@ terminal's own next / previous tab keys are set to Ctrl+Tab / Ctrl+Shift+Tab,
 which Cmd+Tab sends everywhere (in effect once every terminal window has been
 closed). GNOME Terminal, which earlier versions installed, gets no Mac keys:
 remove it (see above).
+
+**In VS Code** the terminal and the editor share one window, so keyd can't
+tell them apart. A small local extension, "Mac keys", picks the key by focus
+the way macOS VS Code does: Cmd+Backspace deletes to the start of the line
+(Ctrl+U in the terminal, Delete All Left in the editor), and Cmd+\ splits the
+terminal while the terminal has focus (the editor keeps Cmd+\ as split
+editor). Cmd+Shift+5, VS Code's other split-terminal key, splits it too
+instead of taking a screenshot (see "When an app's key clashes" above);
+Cmd+Shift+4 and Cmd+Option+S still take one. Option+Backspace deletes the
+previous word in both, with no extension needed. The extension holds only
+keybindings and never touches your `keybindings.json`, so a binding you add
+there still wins. keyd sends Super+Backspace for Cmd+Backspace in VS Code and
+the extension gives it meaning, so with the extension disabled Cmd+Backspace
+does nothing there. VS Code picks it up after a restart.
 
 ### MacBook Touchpad Resume Fix
 The bcm5974 trackpad re-enumerates as a USB device every time the lid opens
