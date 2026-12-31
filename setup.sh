@@ -2069,6 +2069,44 @@ else
 fi
 
 # systemd (power policy layer)
+# One case still needs s2idle. In the journal of April-May 2026, every deep
+# sleep that never woke came on a boot that had already resumed from
+# hibernate: 4 failures in 18 such tries, against 0 in 24 on boots with no
+# hibernate resume (docs/sleep-and-hibernate.md). So once the kernel log shows
+# a hibernate resume, this sleep action writes a drop-in that brings back
+# s2idle and the 3-hour hibernate until the next restart (/run is emptied at
+# boot). The kernel prints the same line when a hibernate fails without
+# powering off; falling back then too is intended. It runs after every wake,
+# and again before the next sleep in case that one failed. Installed before
+# sleep.conf below, so deep sleep is never switched on ahead of its fallback.
+AFTER_HIBERNATE_HOOK=$(cat << 'EOF'
+#!/bin/sh
+# After a hibernate resume, sleep in s2idle until the next restart: deep sleep
+# has failed to wake only on boots that had resumed from hibernate.
+# systemd-sleep reads this drop-in each time it starts; the name sorts after
+# the usual drop-ins in /etc/systemd/sleep.conf.d, so these settings win.
+DIR=/run/systemd/sleep.conf.d
+DROPIN=$DIR/90-after-hibernate.conf
+[ -e "$DROPIN" ] && exit 0
+LOG=$(dmesg) || exit 1
+case $LOG in
+    *"PM: hibernation: hibernation exit"*) ;;
+    *) exit 0 ;;
+esac
+mkdir -p "$DIR" || exit 1
+# Written beside it and renamed, so systemd never reads half a file (it takes
+# only names ending in .conf).
+TMP=$(mktemp "$DIR/.after-hibernate.XXXXXX") || exit 1
+if printf '%s\n' '[Sleep]' 'MemorySleepMode=s2idle' 'HibernateDelaySec=3h' 'HibernateOnACPower=no' > "$TMP" \
+    && chmod 644 "$TMP" && mv "$TMP" "$DROPIN"; then
+    exit 0
+fi
+rm -f "$TMP"
+exit 1
+EOF
+)
+install_sleep_action s2idle-after-hibernate "$AFTER_HIBERNATE_HOOK" "After a hibernate resume, sleep uses s2idle until the next restart" || true
+
 # MemorySleepMode=s2idle makes systemd write s2idle to /sys/power/mem_sleep on
 # every mem suspend, so the fix holds even before the next reboot / if GRUB is
 # regenerated without the param.

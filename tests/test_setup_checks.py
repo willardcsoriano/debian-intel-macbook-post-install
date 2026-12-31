@@ -244,6 +244,170 @@ class SleepConf(unittest.TestCase):
                           "HibernateOnACPower=no", "MemorySleepMode=s2idle"])
 
 
+AFTER_HIBERNATE = setup_extract.heredoc(r"^AFTER_HIBERNATE_HOOK=\$\(cat << 'EOF'$", "EOF")
+MARKER = "[ 5012.345678] PM: hibernation: hibernation exit\n"
+NO_MARKER = ("[    0.000000] Linux version 6.12\n[  100.000000] PM: suspend entry (deep)\n"
+             "[  160.000000] PM: suspend exit\n[  200.000000] PM: hibernation: hibernation entry\n")
+
+
+class SleepAfterHibernate(unittest.TestCase):
+    """The sleep action that brings back s2idle once this boot has resumed
+    from hibernate. The script setup.sh writes is run as a program, with a
+    stub dmesg first on PATH. Its one change for the test is the line naming
+    the drop-in directory, pointed into a temp directory: the script stays
+    free of any override a root service could be steered with."""
+
+    DIR_LINE = "DIR=/run/systemd/sleep.conf.d\n"
+    DROPIN = "[Sleep]\nMemorySleepMode=s2idle\nHibernateDelaySec=3h\nHibernateOnACPower=no\n"
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        self.run_dir = os.path.join(self.dir, "run", "systemd")
+        self.confd = os.path.join(self.run_dir, "sleep.conf.d")
+        self.path = os.path.join(self.confd, "90-after-hibernate.conf")
+        self.bin = os.path.join(self.dir, "bin")
+        os.makedirs(self.run_dir)
+        os.makedirs(self.bin)
+        self.assertEqual(AFTER_HIBERNATE.count(self.DIR_LINE), 1)
+        self.script = os.path.join(self.dir, "action")
+        with open(self.script, "w") as f:
+            f.write(AFTER_HIBERNATE.replace(self.DIR_LINE, f"DIR={shlex.quote(self.confd)}\n"))
+        os.chmod(self.script, 0o755)
+        self.kernel_log(NO_MARKER)
+
+    def stub(self, name, body):
+        with open(os.path.join(self.bin, name), "w") as f:
+            f.write("#!/bin/sh\n" + body + "\n")
+        os.chmod(os.path.join(self.bin, name), 0o755)
+
+    def kernel_log(self, text, rc=0):
+        log = os.path.join(self.dir, "dmesg.log")
+        with open(log, "w") as f:
+            f.write(text)
+        self.stub("dmesg", f"cat {shlex.quote(log)}; exit {rc}")
+
+    def act(self, when="post", command=None):
+        env = dict(os.environ, PATH=self.bin + ":/usr/bin:/bin")
+        return subprocess.run(command or [self.script, when], env=env, capture_output=True,
+                              text=True, timeout=30).returncode
+
+    def files(self):
+        return sorted(os.listdir(self.confd)) if os.path.isdir(self.confd) else []
+
+    def read(self):
+        with open(self.path) as f:
+            return f.read()
+
+    def read_only(self, directory):
+        os.chmod(directory, 0o555)
+        self.addCleanup(os.chmod, directory, 0o755)
+        if os.geteuid() == 0:
+            self.skipTest("root can write a read-only directory")
+
+    def test_a_hibernate_resume_writes_the_dropin_before_and_after_sleep(self):
+        self.kernel_log(NO_MARKER + MARKER + "[ 5013.000000] wlp2s0: associated\n")
+        for when in ("pre", "post"):
+            with self.subTest(when=when):
+                shutil.rmtree(self.confd, ignore_errors=True)
+                self.assertEqual(self.act(when), 0)
+                self.assertEqual(self.files(), ["90-after-hibernate.conf"])
+                self.assertEqual(self.read(), self.DROPIN)
+                self.assertEqual(os.stat(self.path).st_mode & 0o777, 0o644)
+
+    def test_no_hibernate_resume_writes_nothing(self):
+        for text in (NO_MARKER, ""):
+            for when in ("pre", "post"):
+                with self.subTest(when=when, log=text[:20]):
+                    self.kernel_log(text)
+                    self.assertEqual(self.act(when), 0)
+                    self.assertFalse(os.path.exists(self.confd))
+
+    def test_a_second_wake_leaves_the_file_alone(self):
+        self.kernel_log(MARKER)
+        self.act("post")
+        before = os.stat(self.path)
+        for when in ("pre", "post"):
+            self.assertEqual(self.act(when), 0)
+        after = os.stat(self.path)
+        self.assertEqual((after.st_ino, after.st_mtime_ns), (before.st_ino, before.st_mtime_ns))
+        self.assertEqual(self.read(), self.DROPIN)
+        self.assertEqual(self.files(), ["90-after-hibernate.conf"])
+
+    def test_the_dropin_stays_when_the_marker_has_left_the_log(self):
+        self.kernel_log(MARKER)
+        self.act("post")
+        self.kernel_log(NO_MARKER)
+        self.assertEqual(self.act("pre"), 0)
+        self.assertEqual(self.read(), self.DROPIN)
+
+    def test_an_unreadable_kernel_log_fails_and_writes_nothing(self):
+        for when in ("pre", "post"):
+            with self.subTest(when=when):
+                # even one that printed the marker before failing
+                self.kernel_log(MARKER, rc=1)
+                self.assertNotEqual(self.act(when), 0)
+                self.assertFalse(os.path.exists(self.confd))
+
+    def test_a_folder_that_cannot_be_made_fails(self):
+        self.kernel_log(MARKER)
+        self.read_only(self.run_dir)
+        for when in ("pre", "post"):
+            self.assertNotEqual(self.act(when), 0)
+        self.assertEqual(os.listdir(self.run_dir), [])
+
+    def test_a_folder_that_cannot_be_written_fails_with_nothing_left(self):
+        self.kernel_log(MARKER)
+        os.makedirs(self.confd)
+        self.read_only(self.confd)
+        for when in ("pre", "post"):
+            self.assertNotEqual(self.act(when), 0)
+        self.assertEqual(self.files(), [])
+
+    def test_a_write_cut_short_leaves_nothing(self):
+        """A file size limit of zero: the temp file is made, then writing to
+        it fails, as on a full disk."""
+        self.kernel_log(MARKER)
+        limited = ["bash", "-c", 'trap "" XFSZ; ulimit -f 0; exec "$0" post', self.script]
+        self.assertNotEqual(self.act(command=limited), 0)
+        self.assertTrue(os.path.isdir(self.confd))
+        self.assertEqual(self.files(), [])
+
+    def test_a_failed_rename_leaves_nothing(self):
+        self.kernel_log(MARKER)
+        self.stub("mv", "exit 1")
+        self.assertNotEqual(self.act(), 0)
+        self.assertEqual(self.files(), [])
+
+    def test_the_drop_in_directory_in_production(self):
+        self.assertIn("\n" + self.DIR_LINE + "DROPIN=$DIR/90-after-hibernate.conf\n", AFTER_HIBERNATE)
+
+    @unittest.skipUnless(shutil.which("systemd-analyze"), "needs systemd-analyze")
+    def test_systemd_reads_it_after_the_etc_files(self):
+        """systemd's own listing of the sleep config, on a tree with the file
+        setup.sh writes, a drop-in of the user's and this one: the later a
+        file is listed, the more it counts."""
+        self.kernel_log(MARKER)
+        self.act()
+        etc = os.path.join(self.dir, "etc", "systemd")
+        os.makedirs(os.path.join(etc, "sleep.conf.d"))
+        for name in ("sleep.conf", os.path.join("sleep.conf.d", "50-user.conf")):
+            with open(os.path.join(etc, name), "w") as f:
+                f.write("[Sleep]\nMemorySleepMode=deep\n")
+        r = subprocess.run(["systemd-analyze", f"--root={self.dir}", "cat-config", "systemd/sleep.conf"],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        listed = [os.path.relpath(l[2:], self.dir) for l in r.stdout.splitlines()
+                  if l.startswith("# /") and l.endswith(".conf")]
+        self.assertEqual(listed, ["etc/systemd/sleep.conf", "etc/systemd/sleep.conf.d/50-user.conf",
+                                  "run/systemd/sleep.conf.d/90-after-hibernate.conf"])
+
+    @unittest.skipUnless(shutil.which("shellcheck"), "needs shellcheck")
+    def test_the_script_passes_shellcheck(self):
+        r = subprocess.run(["shellcheck", self.script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+
 class SleepKeepsSessionsUnfrozen(unittest.TestCase):
     """Issue #65: systemd's user.slice freeze deadlocked on the document
     portal, so every unit that runs systemd-sleep gets a drop-in that skips it."""
@@ -567,7 +731,8 @@ systemctl() {
     def test_setup_never_writes_into_the_unread_hook_directory(self):
         text = setup_extract.setup_text()
         self.assertNotRegex(text, r"(ensure_file|tee|cp|install) +\S*/etc/systemd/system-sleep/")
-        for name, var in (("touchpad-resume", "TOUCHPAD_RESUME_HOOK"), ("kbd-backlight-suspend", "KBD_SUSPEND_HOOK")):
+        for name, var in (("touchpad-resume", "TOUCHPAD_RESUME_HOOK"), ("kbd-backlight-suspend", "KBD_SUSPEND_HOOK"),
+                          ("s2idle-after-hibernate", "AFTER_HIBERNATE_HOOK")):
             with self.subTest(name=name):
                 self.assertIn(f'install_sleep_action {name} "${var}" ', text)
 
