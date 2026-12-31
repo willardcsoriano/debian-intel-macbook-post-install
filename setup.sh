@@ -245,8 +245,31 @@ vscode_source_ok() {
     [ -n "$keyring" ] && gpg --show-keys "$keyring" > /dev/null 2>&1
 }
 
-# Older versions added mem_sleep_default=s2idle to GRUB's default kernel
-# command line. Take it off again: only as a whole parameter, and only inside
+# The models that get deep sleep on a closed lid: those it has been seen to
+# wake on, matched on the whole DMI product name. Every other Intel MacBook
+# keeps s2idle. The reports for other models are mixed:
+# https://github.com/basecamp/omarchy/issues/1840 has mostly 2018-2019
+# machines that did not wake, one of them helped by s2idle, and a 2015 one
+# that worked after configuration changes. Returns 1 when the name can't be read.
+deep_sleep_model() {
+    local name
+    name=$(cat "$1" 2>/dev/null) || return 1
+    name=${name%"${name##*[![:space:]]}"}
+    case $name in
+        "MacBookAir7,2") return 0 ;;
+    esac
+    return 1
+}
+
+# s2idle is on GRUB's active default kernel command line (not a comment,
+# not another variable).
+grub_has_s2idle() {
+    grep -qE '^GRUB_CMDLINE_LINUX_DEFAULT="[^"]*\bmem_sleep_default=s2idle\b' "$1" 2>/dev/null
+}
+
+# Where deep sleep is switched on, mem_sleep_default=s2idle, which earlier
+# versions added to GRUB's default kernel command line, comes off again: only
+# as a whole parameter, and only inside
 # the quotes of the active GRUB_CMDLINE_LINUX_DEFAULT="..." line, without
 # leaving a doubled or stray space. Returns 0 = removed now, 1 = not there,
 # 2 = failed.
@@ -2172,8 +2195,10 @@ xfconf_set -c xfce4-power-manager -p /xfce4-power-manager/logind-handle-lid-swit
 print_ok "XFCE configured — lid handling delegated to logind"
 
 # kernel and systemd (suspend mechanism and power policy layers)
-# A closed lid sleeps in deep mode (S3, suspend to RAM). Hibernate is only a
-# guard, because on these MacBooks about 1 resume in 30 fails when the firmware's memory map moves by a page, and the
+# A closed lid sleeps in deep mode (S3, suspend to RAM) on the models it has
+# been seen to wake on (deep_sleep_model); others keep s2idle, as earlier
+# releases set it. Hibernate is only a guard, because on these MacBooks about 1
+# resume in 30 fails when the firmware's memory map moves by a page, and the
 # session is lost (docs/sleep-and-hibernate.md). Deep sleep is switched on only
 # with both of its safeguards in place:
 #
@@ -2247,18 +2272,32 @@ SLEEP_CONF_DEEP=$'[Sleep]\nAllowSuspendThenHibernate=yes\nMemorySleepMode=deep\n
 SLEEP_CONF_S2IDLE=$'[Sleep]\nAllowSuspendThenHibernate=yes\nHibernateDelaySec=3h\nHibernateOnACPower=no\nMemorySleepMode=s2idle'
 
 SLEEP_CONF=$SLEEP_CONF_S2IDLE
-fallback_rc=0
-install_sleep_action s2idle-after-hibernate "$AFTER_HIBERNATE_HOOK" "After a hibernate resume, sleep uses s2idle until the next restart" || fallback_rc=$?
-checks_rc=0
-fixed_battery_checks /etc/systemd/system /var/lib/systemd/sleep || checks_rc=$?
-if [ "$fallback_rc" -le 1 ] && [ "$checks_rc" -le 1 ] \
-    && fall_back_if_already_resumed "$SLEEP_ACTION_DIR/s2idle-after-hibernate"; then
-    # Only now: without the safeguards the kernel's default stays s2idle.
-    drop_forced_s2idle /etc/default/grub /boot/grub/grub.cfg
-    SLEEP_CONF=$SLEEP_CONF_DEEP
-    SLEEP_CONF_LABEL="systemd: deep sleep; battery checked hourly, hibernates once a check finds it at 5% or below"
+if deep_sleep_model /sys/class/dmi/id/product_name; then
+    fallback_rc=0
+    install_sleep_action s2idle-after-hibernate "$AFTER_HIBERNATE_HOOK" "After a hibernate resume, sleep uses s2idle until the next restart" || fallback_rc=$?
+    checks_rc=0
+    fixed_battery_checks /etc/systemd/system /var/lib/systemd/sleep || checks_rc=$?
+    if [ "$fallback_rc" -le 1 ] && [ "$checks_rc" -le 1 ] \
+        && fall_back_if_already_resumed "$SLEEP_ACTION_DIR/s2idle-after-hibernate"; then
+        # Only now: without the safeguards the kernel's default stays s2idle.
+        drop_forced_s2idle /etc/default/grub /boot/grub/grub.cfg
+        SLEEP_CONF=$SLEEP_CONF_DEEP
+        SLEEP_CONF_LABEL="systemd: deep sleep; battery checked hourly, hibernates once a check finds it at 5% or below"
+    else
+        SLEEP_CONF_LABEL="systemd: deep sleep NOT switched on, a safeguard is not in place (see above); s2idle, hibernate after 3 hours"
+    fi
 else
-    SLEEP_CONF_LABEL="systemd: deep sleep NOT switched on, a safeguard is not in place (see above); s2idle, hibernate after 3 hours"
+    print_info "Deep sleep is not switched on for this model: it has only been seen to wake on a MacBookAir7,2. Keeping s2idle."
+    if ! grub_has_s2idle /etc/default/grub; then
+        print_info "Forcing s2idle suspend via kernel parameter..."
+        sudo sed -i 's/^\(GRUB_CMDLINE_LINUX_DEFAULT="[^"]*\)"/\1 mem_sleep_default=s2idle"/' /etc/default/grub
+        sudo update-grub
+        print_ok "Kernel set to s2idle suspend (takes full effect after reboot)"
+        REBOOT_REQUIRED=true
+    else
+        print_skip "s2idle kernel parameter already set"
+    fi
+    SLEEP_CONF_LABEL="systemd: s2idle suspend; hibernate after 3 hours on battery or at 5%"
 fi
 
 ensure_file /etc/systemd/sleep.conf "$SLEEP_CONF" "$SLEEP_CONF_LABEL" || true
@@ -2301,8 +2340,8 @@ ensure_file /etc/polkit-1/rules.d/50-disable-hibernate.rules "$HIBERNATE_RULE" "
 
 # keyboard backlight (SMC-controlled peripheral layer)
 # The keyboard backlight is driven by applesmc on a separate power rail from
-# the display panel (intel_backlight). s2idle -- used after a hibernate resume,
-# see s2idle-after-hibernate above -- keeps far more of the system
+# the display panel (intel_backlight). s2idle -- used after a hibernate resume
+# and on models without deep sleep, see above -- keeps far more of the system
 # powered than S3 does, and this LED is one of the things that stays lit as a result:
 # nothing tells it to turn off. Install a sleep hook that forces it to 0
 # before suspend and restores whatever level was set beforehand, on resume

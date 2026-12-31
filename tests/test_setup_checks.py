@@ -42,7 +42,8 @@ def function(name):
 
 def run(script, *args):
     """Run setup.sh functions plus script; returns (rc, stdout)."""
-    code = PRELUDE + "".join(function(f) for f in ("ensure_file", "vscode_source_ok", "grub_drop_s2idle", "grub_cfg_has_s2idle", "grub_mentions_s2idle",
+    code = PRELUDE + "".join(function(f) for f in ("ensure_file", "vscode_source_ok", "deep_sleep_model", "grub_has_s2idle",
+                                                  "grub_drop_s2idle", "grub_cfg_has_s2idle", "grub_mentions_s2idle",
                                                   "drop_forced_s2idle", "fixed_battery_checks",
                                                   "fall_back_if_already_resumed", "upower_time_policy",
                                                   "sleep_keeps_sessions_unfrozen", "managed_launcher",
@@ -311,6 +312,32 @@ def cfg_line(value):
     return f"menuentry x {{\n\tlinux\t/vmlinuz root=UUID=x ro  {value}\n}}\n"
 
 
+class GrubS2idle(unittest.TestCase):
+    """The check behind the step that forces s2idle where deep sleep is not
+    switched on."""
+
+    def check(self, text):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        path = os.path.join(d, "grub")
+        if text is not None:
+            with open(path, "w") as f:
+                f.write(text)
+        return run('if grub_has_s2idle "$1"; then echo true; else echo false; fi', path)[1].strip()
+
+    def test_active_default_line(self):
+        self.assertEqual(self.check(default_line(f"quiet {P}")), "true")
+        self.assertEqual(self.check(default_line(f"{P} quiet")), "true")
+
+    def test_comment_other_variable_or_lookalike_does_not_count(self):
+        self.assertEqual(self.check("#" + default_line(f"quiet {P}") + default_line("quiet")), "false")
+        self.assertEqual(self.check(f'GRUB_CMDLINE_LINUX="{P}"\n' + default_line("quiet")), "false")
+        self.assertEqual(self.check(default_line(f"{P}x")), "false")
+
+    def test_missing_file(self):
+        self.assertEqual(self.check(None), "false")
+
+
 class DropForcedS2idle(unittest.TestCase):
     """The whole removal: the defaults file, update-grub, the generated
     grub.cfg, and what is said."""
@@ -469,6 +496,30 @@ class UpowerTimePolicy(unittest.TestCase):
         self.assertEqual(self.apply(None), ("rc=2", None))
 
 
+class DeepSleepModel(unittest.TestCase):
+    def check(self, text):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        path = os.path.join(d, "product_name")
+        if text is not None:
+            with open(path, "w") as f:
+                f.write(text)
+        return run('set -uo pipefail; if deep_sleep_model "$1"; then echo deep; else echo s2idle; fi',
+                   path)[1].strip()
+
+    def test_the_listed_model_with_the_padding_sysfs_or_firmware_adds(self):
+        for text in ("MacBookAir7,2\n", "MacBookAir7,2", "MacBookAir7,2   \n", "MacBookAir7,2\t\n\n"):
+            with self.subTest(text=text):
+                self.assertEqual(self.check(text), "deep")
+
+    def test_anything_else_keeps_s2idle(self):
+        for text in (None, "", "\n", "MacBookPro16,1\n", "MacBookAir7,21\n", "MacBookAir7,1\n",
+                     "xMacBookAir7,2\n", " MacBookAir7,2\n", "MacBookAir7,2 rev\n", "MacBookAir7,\n",
+                     "MacBookAir?,2\n", "*\n", "MacBookAir7,2\nMacBookPro16,1\n"):
+            with self.subTest(text=text):
+                self.assertEqual(self.check(text), "s2idle")
+
+
 DEEP = ("[Sleep]\nAllowSuspendThenHibernate=yes\nMemorySleepMode=deep\nHibernateDelaySec=7d\n"
         "HibernateOnACPower=no\nSuspendEstimationSec=1h\n")
 S2IDLE = ("[Sleep]\nAllowSuspendThenHibernate=yes\nHibernateDelaySec=3h\n"
@@ -563,7 +614,8 @@ class SleepModeSection(unittest.TestCase):
                 os.remove(self.path(name))
         block = step("AFTER_HIBERNATE_HOOK=$(cat << 'EOF'",
                      'ensure_file /etc/systemd/sleep.conf "$SLEEP_CONF" "$SLEEP_CONF_LABEL" || true')
-        for old, new in (("/etc/default/grub", "$T/grub"),
+        for old, new in (("/sys/class/dmi/id/product_name", "$T/product_name"),
+                         ("/etc/default/grub", "$T/grub"),
                          ("/boot/grub/grub.cfg", "$T/grub.cfg"),
                          (" /etc/systemd/system /var/lib/systemd/sleep ",
                           ' "$T/etc/systemd/system" "$T/var/lib/systemd/sleep" '),
@@ -679,6 +731,46 @@ class SleepModeSection(unittest.TestCase):
         self.write("run", "a file where a directory goes\n")
         grub = self.read("grub"), self.read("grub.cfg")
         self.assert_kept_s2idle(self.apply(), grub)
+
+    def test_unlisted_model_as_the_last_release_left_it_is_untouched(self):
+        self.model("MacBookPro16,1\n")
+        self.previous_release()
+        before = self.tree()
+        out = self.apply()
+        self.assertEqual(self.tree(), before)
+        self.assertFalse(self.exists("updates"))
+        self.assertIn("reboot=false failed=0", out)
+        self.assertNotIn("OK:", out)
+        self.assertNotIn("WARN:", out)
+        self.assertIn("SKIP: s2idle kernel parameter already set", out)
+        self.assertEqual(out.count("Deep sleep is not switched on for this model"), 1)
+
+    def test_unlisted_model_on_a_fresh_install(self):
+        for name, text in (("another model", "MacBookPro16,1\n"), ("a longer name", "MacBookAir7,21\n"),
+                           ("empty", ""), ("unreadable", None)):
+            with self.subTest(name):
+                self.setUp()
+                if text is None:
+                    os.remove(self.path("product_name"))
+                else:
+                    self.model(text)
+                out = self.apply()
+                self.assertEqual(self.read("etc/systemd/sleep.conf"), S2IDLE)
+                self.assertEqual(self.read("grub"), default_line(f"quiet {P}"))
+                self.assertIn(P, self.read("grub.cfg"))
+                self.assert_no_safeguards()
+                self.assertFalse(self.exists("journalctl-calls"))
+                self.assertIn("reboot=true failed=0", out)
+
+    def test_listed_model_with_padding_in_the_name(self):
+        for text in ("MacBookAir7,2", "MacBookAir7,2  \n"):
+            with self.subTest(text=text):
+                self.setUp()
+                self.model(text)
+                self.previous_release()
+                self.assert_deep(self.apply())
+                self.assertEqual(self.read("grub"), default_line("quiet"))
+
 
 class FixedBatteryChecks(unittest.TestCase):
     """The drop-in that keeps suspend-then-hibernate away from systemd's saved
