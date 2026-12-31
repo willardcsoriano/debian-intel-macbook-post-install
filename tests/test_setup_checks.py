@@ -45,7 +45,7 @@ def run(script, *args):
     code = PRELUDE + "".join(function(f) for f in ("ensure_file", "vscode_source_ok", "deep_sleep_model", "grub_has_s2idle",
                                                   "grub_drop_s2idle", "grub_cfg_has_s2idle", "grub_sets_s2idle",
                                                   "drop_forced_s2idle", "fixed_battery_checks",
-                                                  "fall_back_if_already_resumed", "warn_if_sleep_mode_overridden", "upower_time_policy",
+                                                  "fall_back_if_already_resumed", "warn_if_sleep_conf_overridden", "upower_time_policy",
                                                   "sleep_keeps_sessions_unfrozen", "managed_launcher",
                                                   "install_sleep_action"))
     r = subprocess.run(["bash", "-c", code + script, "_", *args],
@@ -628,7 +628,7 @@ class SleepModeSection(unittest.TestCase):
             if self.exists(name):
                 os.remove(self.path(name))
         block = step("AFTER_HIBERNATE_HOOK=$(cat << 'EOF'",
-                     '[ "$sleep_conf_rc" -eq 2 ] || warn_if_sleep_mode_overridden "$SLEEP_CONF"')
+                     '[ "$sleep_conf_rc" -eq 2 ] || warn_if_sleep_conf_overridden "$SLEEP_CONF"')
         for old, new in (("/sys/class/dmi/id/product_name", "$T/product_name"),
                          ("/etc/default/grub", "$T/grub"),
                          ("/boot/grub/grub.cfg", "$T/grub.cfg"),
@@ -868,44 +868,86 @@ class FixedBatteryChecks(unittest.TestCase):
         self.assertEqual([l for l in r.stderr.splitlines() if "probe.service" in l], [], r.stderr)
 
 
-class SleepModeOverride(unittest.TestCase):
-    """The warning when another file decides MemorySleepMode=."""
+class SleepConfOverride(unittest.TestCase):
+    """The warning when another file decides a setting setup.sh wrote. S2IDLE
+    holds one setting of each kind systemd-sleep reads here."""
 
-    def warn(self, listing):
+    MAIN = "# /etc/systemd/sleep.conf\n" + S2IDLE
+    OTHER = "/etc/systemd/sleep.conf.d/50-a.conf"
+    QUIET = ["rc=0 failed=0"]
+
+    def warn(self, listing, content=S2IDLE):
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, ignore_errors=True)
         path = os.path.join(d, "listing")
         with open(path, "w") as f:
             f.write(listing)
         return run('set -uo pipefail; L="$1"; systemd-analyze() { cat "$L"; }\n'
-                   'warn_if_sleep_mode_overridden "$2"; echo "rc=$? failed=${#FAILED[@]}"',
-                   path, DEEP)[1].splitlines()
+                   'warn_if_sleep_conf_overridden "$2"; echo "rc=$? failed=${#FAILED[@]}"',
+                   path, content.rstrip("\n"))[1].splitlines()
 
-    MAIN = "# /etc/systemd/sleep.conf\n" + DEEP
+    def other(self, *lines, file=OTHER):
+        return f"\n# {file}\n[Sleep]\n" + "".join(line + "\n" for line in lines)
+
+    def override(self, *lines):
+        return self.warn(self.MAIN + self.other(*lines))
+
+    def message(self, key, got, want, file=OTHER):
+        return (f"WARN: {file} sets {key}={got}, which overrides the {key}={want} "
+                "just written to /etc/systemd/sleep.conf")
 
     def test_no_other_file_no_warning(self):
-        self.assertEqual(self.warn(self.MAIN), ["rc=0 failed=0"])
+        self.assertEqual(self.warn(self.MAIN), self.QUIET)
+
+    def test_an_override_of_each_key_is_named(self):
+        cases = (("AllowSuspendThenHibernate", "no", "yes"), ("HibernateDelaySec", "7d", "3h"),
+                 ("HibernateOnACPower", "yes", "no"), ("MemorySleepMode", "deep", "s2idle"))
+        self.assertEqual([key for key, _, _ in cases],
+                         [line.split("=")[0] for line in S2IDLE.splitlines()[1:]])
+        for key, got, want in cases:
+            with self.subTest(key=key):
+                self.assertEqual(self.override(f"{key}={got}"),
+                                 [self.message(key, got, want), "rc=0 failed=0"])
+
+    def test_each_file_is_named_for_its_own_setting(self):
+        second = "/run/systemd/sleep.conf.d/60-b.conf"
+        out = self.warn(self.MAIN + self.other("MemorySleepMode=deep")
+                        + self.other("HibernateDelaySec=1h", file=second))
+        self.assertEqual(out, [self.message("HibernateDelaySec", "1h", "3h", second),
+                               self.message("MemorySleepMode", "deep", "s2idle"), "rc=0 failed=0"])
+
+    def test_an_empty_assignment(self):
+        # It resets these, so systemd goes back to its own default...
+        for key, want in (("AllowSuspendThenHibernate", "yes"), ("MemorySleepMode", "s2idle")):
+            with self.subTest(key=key):
+                self.assertEqual(self.override(f"  {key} = "), [self.message(key, "", want), "rc=0 failed=0"])
+        # ...and is ignored for a time span or a boolean, which keep their value.
+        for key in ("HibernateDelaySec", "HibernateOnACPower"):
+            with self.subTest(key=key):
+                self.assertEqual(self.override(f"{key}="), self.QUIET)
+
+    def test_a_boolean_systemd_cannot_read_is_dropped(self):
+        self.assertEqual(self.override("AllowSuspendThenHibernate=maybe", "HibernateOnACPower=2"), self.QUIET)
+        self.assertEqual(self.override("AllowSuspendThenHibernate=no", "AllowSuspendThenHibernate=maybe"),
+                         [self.message("AllowSuspendThenHibernate", "no", "yes"), "rc=0 failed=0"])
+
+    def test_the_same_boolean_spelled_differently(self):
+        self.assertEqual(self.override("AllowSuspendThenHibernate=True", "HibernateOnACPower=off"), self.QUIET)
 
     def test_the_last_setting_wins(self):
-        out = self.warn(self.MAIN + "\n# /etc/systemd/sleep.conf.d/50-a.conf\n[Sleep]\nMemorySleepMode=s2idle\n"
-                        "\n# /etc/systemd/sleep.conf.d/60-b.conf\n[Sleep]\n MemorySleepMode = deep \n")
-        self.assertEqual(out, ["rc=0 failed=0"])
-
-    def test_the_overriding_file_is_named(self):
-        for value in ("s2idle", "", "s2idle deep"):
-            with self.subTest(value=value):
-                out = self.warn(self.MAIN + f"\n# /run/systemd/sleep.conf.d/50-a.conf\n[Sleep]\nMemorySleepMode={value}\n")
-                self.assertEqual(out[0], f"WARN: /run/systemd/sleep.conf.d/50-a.conf sets MemorySleepMode={value}, "
-                                         "which overrides the deep just written to /etc/systemd/sleep.conf")
-                self.assertEqual(out[1], "rc=0 failed=0")
+        out = self.warn(self.MAIN + self.other("MemorySleepMode=deep")
+                        + self.other(" MemorySleepMode = s2idle ", file="/etc/systemd/sleep.conf.d/60-b.conf"))
+        self.assertEqual(out, self.QUIET)
 
     def test_comments_and_the_fallbacks_own_dropin_do_not_count(self):
-        out = self.warn(self.MAIN + "#MemorySleepMode=s2idle\n\n# " + "/" + RUN_DROPIN + "\n" + FALLBACK)
-        self.assertEqual(out, ["rc=0 failed=0"])
+        out = self.warn(self.MAIN + "#MemorySleepMode=deep\n; HibernateDelaySec=1h\n\n# /" + RUN_DROPIN
+                        + "\n[Sleep]\nMemorySleepMode=deep\nHibernateDelaySec=1h\n")
+        self.assertEqual(out, self.QUIET)
 
     def test_nothing_to_read_is_said(self):
         out = self.warn("")
-        self.assertIn("WARN: Could not check which sleep mode", out[0])
+        self.assertEqual(len(out), 2, out)
+        self.assertIn("WARN: Could not check which sleep settings", out[0])
         self.assertEqual(out[1], "rc=0 failed=0")
 
 

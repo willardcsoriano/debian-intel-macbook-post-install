@@ -401,27 +401,57 @@ fall_back_if_already_resumed() {
     fi
 }
 
-# Another sleep.conf file can override the one setup.sh writes. Say so when
-# the sleep mode systemd will use is not the one in CONTENT: cat-config lists
-# the files in the order they apply, so the last setting wins. The fallback's
-# own drop-in is left out, since it overrides on purpose.
-warn_if_sleep_mode_overridden() {
-    local want found from value
-    want=$(sed -n 's/^MemorySleepMode=//p' <<<"$1")
-    found=$(systemd-analyze cat-config systemd/sleep.conf 2>/dev/null | awk '
+# Another sleep.conf file can override the one setup.sh writes. Name each
+# setting of CONTENT that systemd will not use as written: cat-config lists the
+# files in the order they apply, so the last value systemd can read wins. The
+# fallback's own drop-in is left out, since it overrides on purpose.
+warn_if_sleep_conf_overridden() {
+    local found line
+    found=$(systemd-analyze cat-config systemd/sleep.conf 2>/dev/null | WANT=$1 awk '
+        function trim(s) { sub(/^[[:space:]]+/, "", s); sub(/[[:space:]]+$/, "", s); return s }
+        function bool(s) {
+            s = tolower(s)
+            if (s ~ /^(1|yes|y|true|t|on)$/) return "yes"
+            if (s ~ /^(0|no|n|false|f|off)$/) return "no"
+            return ""
+        }
+        # systemd 257 keeps the earlier value when it cannot read a boolean or
+        # a time span. An empty Allow...= or MemorySleepMode= resets it.
+        function taken(key, value) {
+            if (key ~ /^Allow/) return value == "" || bool(value) != ""
+            if (key == "HibernateOnACPower") return bool(value) != ""
+            if (key ~ /Sec$/) return value != ""
+            return 1
+        }
+        BEGIN {
+            lines = split(ENVIRON["WANT"], line, "\n")
+            for (i = 1; i <= lines; i++) {
+                at = index(line[i], "=")
+                if (!at) continue
+                order[++keys] = substr(line[i], 1, at - 1)
+                want[order[keys]] = substr(line[i], at + 1)
+            }
+        }
         /^# \/.*\.conf$/ { file = substr($0, 3); next }
         file ~ /\/run\/systemd\/sleep\.conf\.d\/90-after-hibernate\.conf$/ { next }
-        /^[[:space:]]*MemorySleepMode[[:space:]]*=/ {
-            value = $0; sub(/^[^=]*=[[:space:]]*/, "", value); sub(/[[:space:]]+$/, "", value); from = file
+        (at = index($0, "=")) {
+            key = trim(substr($0, 1, at - 1))
+            value = trim(substr($0, at + 1))
+            if ((key in want) && taken(key, value)) { got[key] = value; from[key] = file }
         }
-        END { printf "%s\t%s", from, value }')
-    from=${found%%$'\t'*}
-    value=${found#*$'\t'}
-    if [ -z "$from" ]; then
-        print_warning "Could not check which sleep mode systemd will use (systemd-analyze cat-config systemd/sleep.conf)"
-    elif [ "$value" != "$want" ]; then
-        print_warning "$from sets MemorySleepMode=$value, which overrides the $want just written to /etc/systemd/sleep.conf"
-    fi
+        END {
+            for (i = 1; i <= keys; i++) {
+                key = order[i]
+                if (!(key in got)) { unread = 1; continue }
+                if (got[key] == want[key] || (bool(want[key]) != "" && bool(got[key]) == bool(want[key]))) continue
+                printf "%s sets %s=%s, which overrides the %s=%s just written to /etc/systemd/sleep.conf\n",
+                    from[key], key, got[key], key, want[key]
+            }
+            if (unread) print "Could not check which sleep settings systemd will use (systemd-analyze cat-config systemd/sleep.conf)"
+        }')
+    while IFS= read -r line; do
+        [ -z "$line" ] || print_warning "$line"
+    done <<<"$found"
 }
 
 # UPower's low-battery policy (CriticalPowerAction) goes by time remaining,
@@ -2333,7 +2363,7 @@ fi
 
 sleep_conf_rc=0
 ensure_file /etc/systemd/sleep.conf "$SLEEP_CONF" "$SLEEP_CONF_LABEL" || sleep_conf_rc=$?
-[ "$sleep_conf_rc" -eq 2 ] || warn_if_sleep_mode_overridden "$SLEEP_CONF"
+[ "$sleep_conf_rc" -eq 2 ] || warn_if_sleep_conf_overridden "$SLEEP_CONF"
 
 # Keep the user session unfrozen while the system sleeps (see
 # sleep_keeps_sessions_unfrozen): without this, one app waiting on the
