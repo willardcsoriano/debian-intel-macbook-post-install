@@ -45,7 +45,7 @@ def run(script, *args):
     code = PRELUDE + "".join(function(f) for f in ("ensure_file", "vscode_source_ok", "deep_sleep_model", "grub_has_s2idle",
                                                   "grub_drop_s2idle", "grub_cfg_has_s2idle", "grub_mentions_s2idle",
                                                   "drop_forced_s2idle", "fixed_battery_checks",
-                                                  "fall_back_if_already_resumed", "upower_time_policy",
+                                                  "fall_back_if_already_resumed", "warn_if_sleep_mode_overridden", "upower_time_policy",
                                                   "sleep_keeps_sessions_unfrozen", "managed_launcher",
                                                   "install_sleep_action"))
     r = subprocess.run(["bash", "-c", code + script, "_", *args],
@@ -613,7 +613,7 @@ class SleepModeSection(unittest.TestCase):
             if self.exists(name):
                 os.remove(self.path(name))
         block = step("AFTER_HIBERNATE_HOOK=$(cat << 'EOF'",
-                     'ensure_file /etc/systemd/sleep.conf "$SLEEP_CONF" "$SLEEP_CONF_LABEL" || true')
+                     '[ "$sleep_conf_rc" -eq 2 ] || warn_if_sleep_mode_overridden "$SLEEP_CONF"')
         for old, new in (("/sys/class/dmi/id/product_name", "$T/product_name"),
                          ("/etc/default/grub", "$T/grub"),
                          ("/boot/grub/grub.cfg", "$T/grub.cfg"),
@@ -732,6 +732,15 @@ class SleepModeSection(unittest.TestCase):
         grub = self.read("grub"), self.read("grub.cfg")
         self.assert_kept_s2idle(self.apply(), grub)
 
+    def test_an_overriding_file_is_named_and_left(self):
+        self.write("etc/systemd/sleep.conf.d/50-mine.conf", "[Sleep]\nMemorySleepMode=s2idle\n")
+        out = self.apply()
+        warning = [l for l in out.splitlines() if l.startswith("WARN:")]
+        self.assertEqual(len(warning), 1, out)
+        self.assertIn("etc/systemd/sleep.conf.d/50-mine.conf sets MemorySleepMode=s2idle", warning[0])
+        self.assertIn("failed=0", out)
+        self.assertEqual(self.read("etc/systemd/sleep.conf.d/50-mine.conf"), "[Sleep]\nMemorySleepMode=s2idle\n")
+
     def test_unlisted_model_as_the_last_release_left_it_is_untouched(self):
         self.model("MacBookPro16,1\n")
         self.previous_release()
@@ -842,6 +851,47 @@ class FixedBatteryChecks(unittest.TestCase):
         shutil.copytree(os.path.dirname(self.dropin), unit + ".d")
         r = subprocess.run(["systemd-analyze", "verify", unit], capture_output=True, text=True, timeout=60)
         self.assertEqual([l for l in r.stderr.splitlines() if "probe.service" in l], [], r.stderr)
+
+
+class SleepModeOverride(unittest.TestCase):
+    """The warning when another file decides MemorySleepMode=."""
+
+    def warn(self, listing):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        path = os.path.join(d, "listing")
+        with open(path, "w") as f:
+            f.write(listing)
+        return run('set -uo pipefail; L="$1"; systemd-analyze() { cat "$L"; }\n'
+                   'warn_if_sleep_mode_overridden "$2"; echo "rc=$? failed=${#FAILED[@]}"',
+                   path, DEEP)[1].splitlines()
+
+    MAIN = "# /etc/systemd/sleep.conf\n" + DEEP
+
+    def test_no_other_file_no_warning(self):
+        self.assertEqual(self.warn(self.MAIN), ["rc=0 failed=0"])
+
+    def test_the_last_setting_wins(self):
+        out = self.warn(self.MAIN + "\n# /etc/systemd/sleep.conf.d/50-a.conf\n[Sleep]\nMemorySleepMode=s2idle\n"
+                        "\n# /etc/systemd/sleep.conf.d/60-b.conf\n[Sleep]\n MemorySleepMode = deep \n")
+        self.assertEqual(out, ["rc=0 failed=0"])
+
+    def test_the_overriding_file_is_named(self):
+        for value in ("s2idle", "", "s2idle deep"):
+            with self.subTest(value=value):
+                out = self.warn(self.MAIN + f"\n# /run/systemd/sleep.conf.d/50-a.conf\n[Sleep]\nMemorySleepMode={value}\n")
+                self.assertEqual(out[0], f"WARN: /run/systemd/sleep.conf.d/50-a.conf sets MemorySleepMode={value}, "
+                                         "which overrides the deep just written to /etc/systemd/sleep.conf")
+                self.assertEqual(out[1], "rc=0 failed=0")
+
+    def test_comments_and_the_fallbacks_own_dropin_do_not_count(self):
+        out = self.warn(self.MAIN + "#MemorySleepMode=s2idle\n\n# " + "/" + RUN_DROPIN + "\n" + FALLBACK)
+        self.assertEqual(out, ["rc=0 failed=0"])
+
+    def test_nothing_to_read_is_said(self):
+        out = self.warn("")
+        self.assertIn("WARN: Could not check which sleep mode", out[0])
+        self.assertEqual(out[1], "rc=0 failed=0")
 
 
 AFTER_HIBERNATE = setup_extract.heredoc(r"^AFTER_HIBERNATE_HOOK=\$\(cat << 'EOF'$", "EOF")

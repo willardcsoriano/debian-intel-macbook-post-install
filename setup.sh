@@ -393,6 +393,29 @@ fall_back_if_already_resumed() {
     fi
 }
 
+# Another sleep.conf file can override the one setup.sh writes. Say so when
+# the sleep mode systemd will use is not the one in CONTENT: cat-config lists
+# the files in the order they apply, so the last setting wins. The fallback's
+# own drop-in is left out, since it overrides on purpose.
+warn_if_sleep_mode_overridden() {
+    local want found from value
+    want=$(sed -n 's/^MemorySleepMode=//p' <<<"$1")
+    found=$(systemd-analyze cat-config systemd/sleep.conf 2>/dev/null | awk '
+        /^# \/.*\.conf$/ { file = substr($0, 3); next }
+        file ~ /\/run\/systemd\/sleep\.conf\.d\/90-after-hibernate\.conf$/ { next }
+        /^[[:space:]]*MemorySleepMode[[:space:]]*=/ {
+            value = $0; sub(/^[^=]*=[[:space:]]*/, "", value); sub(/[[:space:]]+$/, "", value); from = file
+        }
+        END { printf "%s\t%s", from, value }')
+    from=${found%%$'\t'*}
+    value=${found#*$'\t'}
+    if [ -z "$from" ]; then
+        print_warning "Could not check which sleep mode systemd will use (systemd-analyze cat-config systemd/sleep.conf)"
+    elif [ "$value" != "$want" ]; then
+        print_warning "$from sets MemorySleepMode=$value, which overrides the $want just written to /etc/systemd/sleep.conf"
+    fi
+}
+
 # UPower's low-battery policy (CriticalPowerAction) goes by time remaining,
 # not percentage. These batteries can report a full capacity far above their
 # design: one reported 490 Wh on a 54 Wh battery, so a 36% charge read as 2%
@@ -2300,7 +2323,9 @@ else
     SLEEP_CONF_LABEL="systemd: s2idle suspend; hibernate after 3 hours on battery or at 5%"
 fi
 
-ensure_file /etc/systemd/sleep.conf "$SLEEP_CONF" "$SLEEP_CONF_LABEL" || true
+sleep_conf_rc=0
+ensure_file /etc/systemd/sleep.conf "$SLEEP_CONF" "$SLEEP_CONF_LABEL" || sleep_conf_rc=$?
+[ "$sleep_conf_rc" -eq 2 ] || warn_if_sleep_mode_overridden "$SLEEP_CONF"
 
 # Keep the user session unfrozen while the system sleeps (see
 # sleep_keeps_sessions_unfrozen): without this, one app waiting on the
