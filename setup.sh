@@ -248,9 +248,10 @@ vscode_source_ok() {
 # The models that get deep sleep on a closed lid: those it has been seen to
 # wake on, matched on the whole DMI product name. Every other Intel MacBook
 # keeps s2idle. The reports for other models are mixed:
-# https://github.com/basecamp/omarchy/issues/1840 has mostly 2018-2019
-# machines that did not wake, one of them helped by s2idle, and a 2015 one
-# that worked after configuration changes. Returns 1 when the name can't be read.
+# https://github.com/basecamp/omarchy/issues/1840 (Arch, mostly 2018-2020
+# models with a T2 chip) has machines that did not wake, some still after its
+# change to s2idle, and a 2017 and a 2015 MacBook that did after it.
+# Returns 1 when the name can't be read.
 deep_sleep_model() {
     local name
     name=$(cat "$1" 2>/dev/null) || return 1
