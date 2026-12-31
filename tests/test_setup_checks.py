@@ -848,11 +848,14 @@ class SleepConfOverride(unittest.TestCase):
                                self.message("MemorySleepMode", "deep", "s2idle"), "rc=0 failed=0"])
 
     def test_an_empty_assignment(self):
-        # It resets these, so systemd goes back to its own default...
-        for key, want in (("AllowSuspendThenHibernate", "yes"), ("MemorySleepMode", "s2idle")):
-            with self.subTest(key=key):
-                self.assertEqual(self.override(f"  {key} = "), [self.message(key, "", want), "rc=0 failed=0"])
-        # ...and is ignored for a time span or a boolean, which keep their value.
+        # It resets these, so systemd goes back to its own default: the kernel's
+        # sleep mode, and suspend-then-hibernate allowed.
+        self.assertEqual(self.override("  MemorySleepMode = "),
+                         [self.message("MemorySleepMode", "", "s2idle"), "rc=0 failed=0"])
+        self.assertEqual(self.override("AllowSuspendThenHibernate="), self.QUIET)
+        out = self.warn("# /etc/systemd/sleep.conf\n" + DEEP + self.other("AllowSuspendThenHibernate="), DEEP)
+        self.assertEqual(out, [self.message("AllowSuspendThenHibernate", "", "no"), "rc=0 failed=0"])
+        # It is ignored for a time span or HibernateOnACPower, which keep their value.
         for key in ("HibernateDelaySec", "HibernateOnACPower"):
             with self.subTest(key=key):
                 self.assertEqual(self.override(f"{key}="), self.QUIET)

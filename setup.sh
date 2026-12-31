@@ -385,6 +385,7 @@ warn_if_sleep_conf_overridden() {
         }
         # systemd 257 keeps the earlier value when it cannot read a boolean or
         # a time span. An empty Allow...= or MemorySleepMode= resets it.
+        # A reset Allow...= means yes, unless suspend or hibernation is off.
         function taken(key, value) {
             if (key ~ /^Allow/) return value == "" || bool(value) != ""
             if (key == "HibernateOnACPower") return bool(value) != ""
@@ -411,7 +412,8 @@ warn_if_sleep_conf_overridden() {
             for (i = 1; i <= keys; i++) {
                 key = order[i]
                 if (!(key in got)) { unread = 1; continue }
-                if (got[key] == want[key] || (bool(want[key]) != "" && bool(got[key]) == bool(want[key]))) continue
+                now = (key ~ /^Allow/ && got[key] == "") ? "yes" : got[key]
+                if (now == want[key] || (bool(want[key]) != "" && bool(now) == bool(want[key]))) continue
                 printf "%s sets %s=%s, which overrides the %s=%s just written to /etc/systemd/sleep.conf\n",
                     from[key], key, got[key], key, want[key]
             }
