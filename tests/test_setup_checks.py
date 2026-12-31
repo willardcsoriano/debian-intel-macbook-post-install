@@ -41,7 +41,7 @@ def function(name):
 
 def run(script, *args):
     """Run setup.sh functions plus script; returns (rc, stdout)."""
-    code = PRELUDE + "".join(function(f) for f in ("ensure_file", "vscode_source_ok", "grub_has_s2idle", "upower_time_policy",
+    code = PRELUDE + "".join(function(f) for f in ("ensure_file", "vscode_source_ok", "grub_drop_s2idle", "upower_time_policy",
                                                   "sleep_keeps_sessions_unfrozen", "managed_launcher",
                                                   "install_sleep_action"))
     r = subprocess.run(["bash", "-c", code + script, "_", *args],
@@ -158,29 +158,179 @@ class VscodeSource(unittest.TestCase):
         self.assertEqual(self.check("deb https://packages.microsoft.com/repos/code stable main\n"), "false")
 
 
-class GrubS2idle(unittest.TestCase):
-    def check(self, text):
+def step(first_line, last_line):
+    """The lines of setup.sh from first_line to the next last_line, both
+    included; first_line must occur exactly once."""
+    lines = setup_extract.setup_text().split("\n")
+    starts = [i for i, line in enumerate(lines) if line == first_line]
+    if len(starts) != 1:
+        raise LookupError(f"{len(starts)} lines of setup.sh are {first_line!r}")
+    return "\n".join(lines[starts[0]:lines.index(last_line, starts[0]) + 1]) + "\n"
+
+
+P = "mem_sleep_default=s2idle"
+
+
+def default_line(value):
+    return f'GRUB_CMDLINE_LINUX_DEFAULT="{value}"\n'
+
+
+class GrubDropS2idle(unittest.TestCase):
+    """Issue #109: take the forced s2idle parameter off the kernel command
+    line again, and touch nothing else."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        self.path = os.path.join(self.dir, "grub")
+
+    def apply(self, text):
+        """(first rc, second rc, file afterwards) for a file holding text."""
+        with open(self.path, "w") as f:
+            f.write(text)
+        _, out = run('grub_drop_s2idle "$1"; echo "$?"; cp "$1" "$1.first"; grub_drop_s2idle "$1"; echo "$?"',
+                     self.path)
+        first, second = out.split()
+        with open(self.path) as f, open(self.path + ".first") as g:
+            after = f.read()
+            self.assertEqual(after, g.read(), "the second run changed the file")
+        return int(first), int(second), after
+
+    def removed(self, value, expected):
+        self.assertEqual(self.apply(default_line(value)), (0, 1, default_line(expected)))
+
+    def untouched(self, text):
+        self.assertEqual(self.apply(text), (1, 1, text))
+
+    def test_alone(self):
+        self.removed(P, "")
+
+    def test_first(self):
+        self.removed(f"{P} quiet splash", "quiet splash")
+
+    def test_last(self):
+        self.removed(f"quiet {P}", "quiet")
+
+    def test_in_the_middle(self):
+        self.removed(f"quiet {P} splash", "quiet splash")
+
+    def test_no_doubled_or_stray_space_is_left(self):
+        for value, expected in ((f" {P}", ""), (f"{P} ", ""), (f"  {P}  quiet", "quiet"),
+                                (f"quiet  {P}  ", "quiet"), (f"quiet\t{P}\tsplash", "quiet\tsplash")):
+            with self.subTest(value=value):
+                self.removed(value, expected)
+
+    def test_twice_over(self):
+        for value, expected in ((f"{P} {P}", ""), (f"quiet {P} {P} splash", "quiet splash"),
+                                (f"{P} quiet {P}", "quiet")):
+            with self.subTest(value=value):
+                self.removed(value, expected)
+
+    def test_absent(self):
+        for value in ("", "quiet splash", "mem_sleep_default=deep"):
+            with self.subTest(value=value):
+                self.untouched(default_line(value))
+
+    def test_longer_words_are_other_parameters(self):
+        for word in (f"{P}x", f"x{P}", f"foo.{P}", f"{P},deep"):
+            with self.subTest(word=word):
+                self.untouched(default_line(f"quiet {word}"))
+
+    def test_a_longer_word_stays_when_the_parameter_goes(self):
+        self.removed(f"{P}x {P} quiet", f"{P}x quiet")
+
+    def test_comments_and_other_variables_are_left_alone(self):
+        others = (f'#GRUB_CMDLINE_LINUX_DEFAULT="quiet {P}"\n'
+                  f'# {P} was added here\n'
+                  f'GRUB_CMDLINE_LINUX="{P}"\n'
+                  f'GRUB_CMDLINE_LINUX_DEFAULT_OLD="quiet {P}"\n')
+        self.untouched(others + default_line("quiet"))
+        self.assertEqual(self.apply(others + default_line(f"quiet {P}") + "GRUB_TIMEOUT=5\n"),
+                         (0, 1, others + default_line("quiet") + "GRUB_TIMEOUT=5\n"))
+
+    def test_text_after_the_closing_quote_is_left_alone(self):
+        comment = f' # was "quiet {P}"'
+        self.untouched('GRUB_CMDLINE_LINUX_DEFAULT="quiet"' + comment + "\n")
+        self.assertEqual(self.apply(f'GRUB_CMDLINE_LINUX_DEFAULT="quiet {P}"' + comment + "\n"),
+                         (0, 1, 'GRUB_CMDLINE_LINUX_DEFAULT="quiet"' + comment + "\n"))
+
+    def test_undoes_exactly_what_older_versions_did(self):
+        """The sed earlier releases ran, on Debian's default line."""
+        add = r"""sed -i 's/^\(GRUB_CMDLINE_LINUX_DEFAULT="[^"]*\)"/\1 mem_sleep_default=s2idle"/' "$1" """
+        for value in ("quiet", "quiet splash", ""):
+            with self.subTest(value=value):
+                with open(self.path, "w") as f:
+                    f.write(default_line(value))
+                _, out = run(add + '; grub_drop_s2idle "$1"; echo "$?"', self.path)
+                self.assertEqual(out.strip(), "0")
+                with open(self.path) as f:
+                    self.assertEqual(f.read(), default_line(value))
+
+    def test_no_file_is_nothing_to_remove(self):
+        _, out = run('grub_drop_s2idle "$1"; echo "$?"', self.path)
+        self.assertEqual(out.strip(), "1")
+        self.assertFalse(os.path.exists(self.path))
+
+    def test_a_failed_edit_is_a_failure(self):
+        with open(self.path, "w") as f:
+            f.write(default_line(f"quiet {P}"))
+        for broken in ("sed() { return 1; }", "sed() { return 0; }"):  # fails, or changes nothing
+            with self.subTest(broken=broken):
+                _, out = run(broken + '; grub_drop_s2idle "$1"; echo "$?"', self.path)
+                self.assertEqual(out.strip(), "2")
+
+    def test_an_unreadable_file_is_a_failure(self):
+        with open(self.path, "w") as f:
+            f.write(default_line(f"quiet {P}"))
+        os.chmod(self.path, 0o000)
+        if os.access(self.path, os.R_OK):
+            self.skipTest("running as root: the file is still readable")
+        _, out = run('grub_drop_s2idle "$1" 2>/dev/null; echo "$?"', self.path)
+        self.assertEqual(out.strip(), "2")
+
+
+class GrubStep(unittest.TestCase):
+    """What setup.sh does around grub_drop_s2idle: update-grub and a reboot
+    only when the file changed."""
+
+    def apply(self, value, env=""):
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, ignore_errors=True)
         path = os.path.join(d, "grub")
-        if text is not None:
-            with open(path, "w") as f:
-                f.write(text)
-        return run('if grub_has_s2idle "$1"; then echo true; else echo false; fi', path)[1].strip()
+        with open(path, "w") as f:
+            f.write(default_line(value))
+        block = step("grub_rc=0", "esac")
+        self.assertEqual(block.count("grub_drop_s2idle /etc/default/grub "), 1)
+        block = block.replace("grub_drop_s2idle /etc/default/grub ", 'grub_drop_s2idle "$GRUB_FILE" ')
+        _, out = run('REBOOT_REQUIRED=false GRUB_FILE="$1"; update-grub() { echo ran >> "$GRUB_FILE.updates"; }\n'
+                     + env + "\n" + block +
+                     'echo "reboot=$REBOOT_REQUIRED failed=${#FAILED[@]}"', path)
+        updates = path + ".updates"
+        with open(path) as f:
+            return out, os.path.exists(updates), f.read()
 
-    def test_active_default_line(self):
-        self.assertEqual(self.check('GRUB_CMDLINE_LINUX_DEFAULT="quiet mem_sleep_default=s2idle"\n'), "true")
-        self.assertEqual(self.check('GRUB_CMDLINE_LINUX_DEFAULT="mem_sleep_default=s2idle quiet"\n'), "true")
+    def test_removal_updates_grub_and_asks_for_a_reboot(self):
+        out, updated, after = self.apply(f"quiet {P}")
+        self.assertTrue(updated)
+        self.assertIn("reboot=true failed=0", out)
+        self.assertEqual(after, default_line("quiet"))
 
-    def test_comment_other_variable_or_lookalike_does_not_count(self):
-        self.assertEqual(self.check('#GRUB_CMDLINE_LINUX_DEFAULT="quiet mem_sleep_default=s2idle"\n'
-                                    'GRUB_CMDLINE_LINUX_DEFAULT="quiet"\n'), "false")
-        self.assertEqual(self.check('GRUB_CMDLINE_LINUX="mem_sleep_default=s2idle"\n'
-                                    'GRUB_CMDLINE_LINUX_DEFAULT="quiet"\n'), "false")
-        self.assertEqual(self.check('GRUB_CMDLINE_LINUX_DEFAULT="mem_sleep_default=s2idlex"\n'), "false")
+    def test_nothing_to_remove_is_a_skip(self):
+        out, updated, after = self.apply("quiet")
+        self.assertFalse(updated)
+        self.assertIn("SKIP:", out)
+        self.assertIn("reboot=false failed=0", out)
 
-    def test_missing_file(self):
-        self.assertEqual(self.check(None), "false")
+    def test_failed_update_grub_is_a_failure(self):
+        out, _, _ = self.apply(f"quiet {P}", "update-grub() { return 1; }")
+        self.assertIn("FAIL: update-grub", out)
+        self.assertNotIn("OK:", out)
+        self.assertIn("reboot=true failed=1", out)
+
+    def test_failed_removal_is_a_failure_and_no_update(self):
+        out, updated, _ = self.apply(f"quiet {P}", "sed() { return 1; }")
+        self.assertFalse(updated)
+        self.assertIn("reboot=false failed=1", out)
 
 
 class UpowerTimePolicy(unittest.TestCase):
@@ -228,20 +378,74 @@ class UpowerTimePolicy(unittest.TestCase):
 
 
 class SleepConf(unittest.TestCase):
-    """Issue #94: about 1 hibernate resume in 30 fails on this firmware, so
-    hibernate is the fallback, as on a Mac: 3 hours on battery, never on AC,
-    and systemd's own 5% battery floor."""
+    """Issue #109: a closed lid sleeps in deep mode, but only once the
+    fallback for a boot that resumed from hibernate is in place. The delay is
+    what makes systemd check the battery on a timer."""
 
-    def lines(self):
-        text = setup_extract.setup_text()
-        m = re.findall(r"ensure_file /etc/systemd/sleep\.conf \\\n\s*\$'([^']*)'", text)
-        self.assertEqual(len(m), 1)
-        return m[0].split("\\n")
+    DEEP = ("[Sleep]\nAllowSuspendThenHibernate=yes\nMemorySleepMode=deep\n"
+            "HibernateDelaySec=7d\nHibernateOnACPower=no\n")
+    S2IDLE = ("[Sleep]\nAllowSuspendThenHibernate=yes\nHibernateDelaySec=3h\n"
+              "HibernateOnACPower=no\nMemorySleepMode=s2idle\n")
 
-    def test_the_file(self):
-        self.assertEqual(self.lines(),
-                         ["[Sleep]", "AllowSuspendThenHibernate=yes", "HibernateDelaySec=3h",
-                          "HibernateOnACPower=no", "MemorySleepMode=s2idle"])
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        self.path = os.path.join(self.dir, "sleep.conf")
+
+    def write(self, text):
+        with open(self.path, "w") as f:
+            f.write(text)
+
+    def read(self):
+        with open(self.path) as f:
+            return f.read()
+
+    def apply(self, env=""):
+        """Run setup.sh's own step, from the fallback's script through the
+        ensure_file call, with the real install_sleep_action working in a temp
+        directory and sleep.conf pointed there too."""
+        block = step("AFTER_HIBERNATE_HOOK=$(cat << 'EOF'",
+                     'ensure_file /etc/systemd/sleep.conf "$SLEEP_CONF" "$SLEEP_CONF_LABEL" || true')
+        self.assertEqual(block.count("ensure_file /etc/systemd/sleep.conf "), 1)
+        block = block.replace("ensure_file /etc/systemd/sleep.conf ", 'ensure_file "$T/sleep.conf" ')
+        return run(f'T="$1"; {env}' + InstallSleepAction.STUB + block + 'echo "failed=${#FAILED[@]}"',
+                   self.dir)[1]
+
+    def test_the_file_setup_writes(self):
+        self.write(self.S2IDLE)  # what earlier releases wrote
+        out = self.apply()
+        self.assertIn("OK: systemd: deep sleep; hibernate when", out)
+        self.assertIn("failed=0", out)
+        self.assertEqual(self.read(), self.DEEP)
+        self.assertTrue(os.path.exists(os.path.join(self.dir, "enabled")))
+
+    def test_a_rerun_keeps_deep_sleep(self):
+        self.apply()
+        out = self.apply()
+        self.assertIn("SKIP: systemd: deep sleep; hibernate when", out)
+        self.assertIn("failed=0", out)
+        self.assertEqual(self.read(), self.DEEP)
+
+    def test_no_fallback_no_deep_sleep(self):
+        for before in (None, self.S2IDLE, self.DEEP):
+            with self.subTest(before=before):
+                if before is not None:
+                    self.write(before)
+                out = self.apply("ENABLE_FAILS=1; ")
+                self.assertIn("systemd: deep sleep NOT switched on, its after-hibernate fallback failed", out)
+                self.assertIn("failed=1", out)
+                self.assertEqual(self.read(), self.S2IDLE)
+
+    def test_an_unwritable_fallback_script_also_keeps_deep_sleep_off(self):
+        sbin = os.path.join(self.dir, "sbin")
+        os.makedirs(sbin)
+        os.chmod(sbin, 0o555)
+        self.addCleanup(os.chmod, sbin, 0o755)
+        if os.geteuid() == 0:
+            self.skipTest("root can write a read-only directory")
+        out = self.apply()
+        self.assertIn("failed=1", out)
+        self.assertEqual(self.read(), self.S2IDLE)
 
 
 AFTER_HIBERNATE = setup_extract.heredoc(r"^AFTER_HIBERNATE_HOOK=\$\(cat << 'EOF'$", "EOF")
