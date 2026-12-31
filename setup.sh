@@ -270,6 +270,53 @@ grub_drop_s2idle() {
     [ "$rc" -eq 1 ] || return 2
 }
 
+# The parameter is on a kernel line of the generated grub.cfg, which only root
+# can read.
+grub_cfg_has_s2idle() {
+    sudo grep -qE '^[[:space:]]*linux[[:space:]](.*[[:space:]])?mem_sleep_default=s2idle([[:space:]]|$)' "$1" 2>/dev/null
+}
+
+# The parameter is set anywhere in FILE outside a comment, in whatever form.
+grub_mentions_s2idle() {
+    sed -e 's/^[[:space:]]*#.*//' -e 's/[[:space:]]#.*//' "$1" 2>/dev/null \
+        | grep -E '(^|[[:space:]"'\''=])mem_sleep_default=s2idle([[:space:]"'\''\;]|$)' > /dev/null
+}
+
+# Take the forced s2idle off GRUB's defaults FILE and out of the grub.cfg CFG
+# generated from it. update-grub runs while either still has it, so a run
+# where update-grub failed is finished by the next. A form of the setting that
+# grub_drop_s2idle does not edit is left alone and named.
+drop_forced_s2idle() {
+    local file=$1 cfg=$2 rc=0 mentioned=false stale=false
+    grub_drop_s2idle "$file" || rc=$?
+    if [ "$rc" -eq 2 ]; then
+        print_fail "Removing mem_sleep_default=s2idle from $file"
+        FAILED+=("GRUB sleep parameter")
+        return 2
+    fi
+    grub_mentions_s2idle "$file" && mentioned=true
+    grub_cfg_has_s2idle "$cfg" && stale=true
+    if [ "$rc" -eq 0 ] || { $stale && ! $mentioned; }; then
+        [ "$rc" -eq 0 ] && REBOOT_REQUIRED=true
+        if ! sudo update-grub >>"$LOG_FILE" 2>&1; then
+            print_fail "update-grub after removing the s2idle kernel parameter (see $LOG_FILE; run: sudo update-grub)"
+            FAILED+=("update-grub")
+            return 2
+        fi
+        if ! grub_cfg_has_s2idle "$cfg"; then
+            REBOOT_REQUIRED=true
+            print_ok "Removed the forced s2idle kernel parameter (takes full effect after reboot)"
+        elif ! $mentioned; then
+            print_warning "mem_sleep_default=s2idle is still on a kernel line of $cfg: something besides $file puts it there (see /etc/default/grub.d and /etc/grub.d)"
+        fi
+    elif ! $mentioned; then
+        print_skip "No forced s2idle kernel parameter"
+    fi
+    if $mentioned; then
+        print_warning "$file still sets mem_sleep_default=s2idle in a form this script does not edit: remove it there, then run: sudo update-grub"
+    fi
+}
+
 # UPower's low-battery policy (CriticalPowerAction) goes by time remaining,
 # not percentage. These batteries can report a full capacity far above their
 # design: one reported 490 Wh on a 54 Wh battery, so a 36% charge read as 2%
@@ -2071,29 +2118,6 @@ xfconf_set -c xfce4-power-manager -p /xfce4-power-manager/lock-screen-suspend-hi
 xfconf_set -c xfce4-power-manager -p /xfce4-power-manager/logind-handle-lid-switch -s true --create -t bool
 print_ok "XFCE configured — lid handling delegated to logind"
 
-# kernel (suspend mechanism layer)
-# A closed lid sleeps in deep mode (S3, suspend to RAM). Older versions
-# forced s2idle on the kernel command line; take that off, so the kernel's
-# default agrees with sleep.conf below.
-grub_rc=0
-grub_drop_s2idle /etc/default/grub || grub_rc=$?
-case $grub_rc in
-    0)
-        REBOOT_REQUIRED=true
-        if sudo update-grub >>"$LOG_FILE" 2>&1; then
-            print_ok "Removed the forced s2idle kernel parameter (takes full effect after reboot)"
-        else
-            print_fail "update-grub after removing the s2idle kernel parameter (see $LOG_FILE; run: sudo update-grub)"
-            FAILED+=("update-grub")
-        fi
-        ;;
-    1) print_skip "No forced s2idle kernel parameter" ;;
-    *)
-        print_fail "Removing mem_sleep_default=s2idle from /etc/default/grub"
-        FAILED+=("GRUB sleep parameter")
-        ;;
-esac
-
 # systemd (power policy layer)
 # One case still needs s2idle. In the journal of April-May 2026, every deep
 # sleep that never woke came on a boot that had already resumed from
@@ -2157,6 +2181,8 @@ SLEEP_CONF_DEEP=$'[Sleep]\nAllowSuspendThenHibernate=yes\nMemorySleepMode=deep\n
 SLEEP_CONF_S2IDLE=$'[Sleep]\nAllowSuspendThenHibernate=yes\nHibernateDelaySec=3h\nHibernateOnACPower=no\nMemorySleepMode=s2idle'
 case $fallback_rc in
     0|1)
+        # Only now: without the fallback the kernel's default stays s2idle.
+        drop_forced_s2idle /etc/default/grub /boot/grub/grub.cfg
         SLEEP_CONF=$SLEEP_CONF_DEEP
         SLEEP_CONF_LABEL="systemd: deep sleep; hibernate when the battery is nearly empty"
         ;;
