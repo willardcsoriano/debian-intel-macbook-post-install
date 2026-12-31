@@ -24,6 +24,7 @@ print_ok()   { echo "OK: $1"; }
 print_skip() { echo "SKIP: $1"; }
 print_fail() { echo "FAIL: $1"; }
 print_info() { echo "INFO: $1"; }
+print_warning() { echo "WARN: $1"; }
 FAILED=()
 LOG_FILE=/dev/null
 '''
@@ -41,7 +42,10 @@ def function(name):
 
 def run(script, *args):
     """Run setup.sh functions plus script; returns (rc, stdout)."""
-    code = PRELUDE + "".join(function(f) for f in ("ensure_file", "vscode_source_ok", "grub_has_s2idle", "upower_time_policy",
+    code = PRELUDE + "".join(function(f) for f in ("ensure_file", "vscode_source_ok", "deep_sleep_model", "grub_has_s2idle",
+                                                  "grub_drop_s2idle", "grub_cfg_has_s2idle", "grub_sets_s2idle",
+                                                  "drop_forced_s2idle",
+                                                  "fall_back_if_already_resumed", "warn_if_sleep_conf_overridden", "upower_time_policy",
                                                   "sleep_keeps_sessions_unfrozen", "managed_launcher",
                                                   "install_sleep_action"))
     r = subprocess.run(["bash", "-c", code + script, "_", *args],
@@ -158,7 +162,160 @@ class VscodeSource(unittest.TestCase):
         self.assertEqual(self.check("deb https://packages.microsoft.com/repos/code stable main\n"), "false")
 
 
+def step(first_line, last_line):
+    """The lines of setup.sh from first_line to the next last_line, both
+    included; first_line must occur exactly once."""
+    lines = setup_extract.setup_text().split("\n")
+    starts = [i for i, line in enumerate(lines) if line == first_line]
+    if len(starts) != 1:
+        raise LookupError(f"{len(starts)} lines of setup.sh are {first_line!r}")
+    return "\n".join(lines[starts[0]:lines.index(last_line, starts[0]) + 1]) + "\n"
+
+
+P = "mem_sleep_default=s2idle"
+
+
+def default_line(value):
+    return f'GRUB_CMDLINE_LINUX_DEFAULT="{value}"\n'
+
+
+class GrubDropS2idle(unittest.TestCase):
+    """Issue #109: take the forced s2idle parameter off the kernel command
+    line again, and touch nothing else."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        self.path = os.path.join(self.dir, "grub")
+
+    def apply(self, text):
+        """(first rc, second rc, file afterwards) for a file holding text."""
+        with open(self.path, "w") as f:
+            f.write(text)
+        _, out = run('grub_drop_s2idle "$1"; echo "$?"; cp "$1" "$1.first"; grub_drop_s2idle "$1"; echo "$?"',
+                     self.path)
+        first, second = out.split()
+        with open(self.path) as f, open(self.path + ".first") as g:
+            after = f.read()
+            self.assertEqual(after, g.read(), "the second run changed the file")
+        return int(first), int(second), after
+
+    def removed(self, value, expected):
+        self.assertEqual(self.apply(default_line(value)), (0, 1, default_line(expected)))
+
+    def untouched(self, text):
+        self.assertEqual(self.apply(text), (1, 1, text))
+
+    def test_alone(self):
+        self.removed(P, "")
+
+    def test_first(self):
+        self.removed(f"{P} quiet splash", "quiet splash")
+
+    def test_last(self):
+        self.removed(f"quiet {P}", "quiet")
+
+    def test_in_the_middle(self):
+        self.removed(f"quiet {P} splash", "quiet splash")
+
+    def test_no_doubled_or_stray_space_is_left(self):
+        for value, expected in ((f" {P}", ""), (f"{P} ", ""), (f"  {P}  quiet", "quiet"),
+                                (f"quiet  {P}  ", "quiet"), (f"quiet\t{P}\tsplash", "quiet\tsplash")):
+            with self.subTest(value=value):
+                self.removed(value, expected)
+
+    def test_twice_over(self):
+        for value, expected in ((f"{P} {P}", ""), (f"quiet {P} {P} splash", "quiet splash"),
+                                (f"{P} quiet {P}", "quiet")):
+            with self.subTest(value=value):
+                self.removed(value, expected)
+
+    def test_absent(self):
+        for value in ("", "quiet splash", "mem_sleep_default=deep"):
+            with self.subTest(value=value):
+                self.untouched(default_line(value))
+
+    def test_longer_words_are_other_parameters(self):
+        for word in (f"{P}x", f"x{P}", f"foo.{P}", f"{P},deep"):
+            with self.subTest(word=word):
+                self.untouched(default_line(f"quiet {word}"))
+
+    def test_a_longer_word_stays_when_the_parameter_goes(self):
+        self.removed(f"{P}x {P} quiet", f"{P}x quiet")
+
+    def test_comments_and_other_variables_are_left_alone(self):
+        others = (f'#GRUB_CMDLINE_LINUX_DEFAULT="quiet {P}"\n'
+                  f'# {P} was added here\n'
+                  f'GRUB_CMDLINE_LINUX="{P}"\n'
+                  f'GRUB_CMDLINE_LINUX_DEFAULT_OLD="quiet {P}"\n')
+        self.untouched(others + default_line("quiet"))
+        self.assertEqual(self.apply(others + default_line(f"quiet {P}") + "GRUB_TIMEOUT=5\n"),
+                         (0, 1, others + default_line("quiet") + "GRUB_TIMEOUT=5\n"))
+
+    def test_text_after_the_closing_quote_is_left_alone(self):
+        comment = f' # was "quiet {P}"'
+        self.untouched('GRUB_CMDLINE_LINUX_DEFAULT="quiet"' + comment + "\n")
+        self.assertEqual(self.apply(f'GRUB_CMDLINE_LINUX_DEFAULT="quiet {P}"' + comment + "\n"),
+                         (0, 1, 'GRUB_CMDLINE_LINUX_DEFAULT="quiet"' + comment + "\n"))
+
+    def test_undoes_exactly_what_older_versions_did(self):
+        """The sed earlier releases ran, on Debian's default line."""
+        add = r"""sed -i 's/^\(GRUB_CMDLINE_LINUX_DEFAULT="[^"]*\)"/\1 mem_sleep_default=s2idle"/' "$1" """
+        for value in ("quiet", "quiet splash", ""):
+            with self.subTest(value=value):
+                with open(self.path, "w") as f:
+                    f.write(default_line(value))
+                _, out = run(add + '; grub_drop_s2idle "$1"; echo "$?"', self.path)
+                self.assertEqual(out.strip(), "0")
+                with open(self.path) as f:
+                    self.assertEqual(f.read(), default_line(value))
+
+    def test_no_file_is_nothing_to_remove(self):
+        _, out = run('grub_drop_s2idle "$1"; echo "$?"', self.path)
+        self.assertEqual(out.strip(), "1")
+        self.assertFalse(os.path.exists(self.path))
+
+    def test_a_failed_edit_is_a_failure(self):
+        with open(self.path, "w") as f:
+            f.write(default_line(f"quiet {P}"))
+        for broken in ("sed() { return 1; }", "sed() { return 0; }"):  # fails, or changes nothing
+            with self.subTest(broken=broken):
+                _, out = run(broken + '; grub_drop_s2idle "$1"; echo "$?"', self.path)
+                self.assertEqual(out.strip(), "2")
+
+    def test_an_unreadable_file_is_a_failure(self):
+        with open(self.path, "w") as f:
+            f.write(default_line(f"quiet {P}"))
+        os.chmod(self.path, 0o000)
+        if os.access(self.path, os.R_OK):
+            self.skipTest("running as root: the file is still readable")
+        _, out = run('grub_drop_s2idle "$1" 2>/dev/null; echo "$?"', self.path)
+        self.assertEqual(out.strip(), "2")
+
+
+# Stands in for grub-mkconfig: it sources the defaults file, as the real one
+# does, and writes the kernel line into grub.cfg. $T is the test directory.
+FAKE_UPDATE_GRUB = r"""
+update-grub() {
+    echo ran >> "$T/updates"
+    [ -z "${UPDATE_FAILS:-}" ] || return 1
+    ( unset GRUB_CMDLINE_LINUX GRUB_CMDLINE_LINUX_DEFAULT
+      . "$T/grub"
+      printf 'menuentry x {\n\tlinux\t/vmlinuz root=UUID=x ro %s %s\n}\n' \
+          "${GRUB_CMDLINE_LINUX:-}" "${GRUB_CMDLINE_LINUX_DEFAULT:-}" ) > "$T/grub.cfg"
+    [ -z "${CUSTOM_ENTRY:-}" ] || printf '\tlinux\t/vmlinuz ro %s\n' "$CUSTOM_ENTRY" >> "$T/grub.cfg"
+}
+"""
+
+
+def cfg_line(value):
+    return f"menuentry x {{\n\tlinux\t/vmlinuz root=UUID=x ro  {value}\n}}\n"
+
+
 class GrubS2idle(unittest.TestCase):
+    """The check behind the step that forces s2idle where deep sleep is not
+    switched on."""
+
     def check(self, text):
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, ignore_errors=True)
@@ -169,18 +326,145 @@ class GrubS2idle(unittest.TestCase):
         return run('if grub_has_s2idle "$1"; then echo true; else echo false; fi', path)[1].strip()
 
     def test_active_default_line(self):
-        self.assertEqual(self.check('GRUB_CMDLINE_LINUX_DEFAULT="quiet mem_sleep_default=s2idle"\n'), "true")
-        self.assertEqual(self.check('GRUB_CMDLINE_LINUX_DEFAULT="mem_sleep_default=s2idle quiet"\n'), "true")
+        self.assertEqual(self.check(default_line(f"quiet {P}")), "true")
+        self.assertEqual(self.check(default_line(f"{P} quiet")), "true")
 
     def test_comment_other_variable_or_lookalike_does_not_count(self):
-        self.assertEqual(self.check('#GRUB_CMDLINE_LINUX_DEFAULT="quiet mem_sleep_default=s2idle"\n'
-                                    'GRUB_CMDLINE_LINUX_DEFAULT="quiet"\n'), "false")
-        self.assertEqual(self.check('GRUB_CMDLINE_LINUX="mem_sleep_default=s2idle"\n'
-                                    'GRUB_CMDLINE_LINUX_DEFAULT="quiet"\n'), "false")
-        self.assertEqual(self.check('GRUB_CMDLINE_LINUX_DEFAULT="mem_sleep_default=s2idlex"\n'), "false")
+        self.assertEqual(self.check("#" + default_line(f"quiet {P}") + default_line("quiet")), "false")
+        self.assertEqual(self.check(f'GRUB_CMDLINE_LINUX="{P}"\n' + default_line("quiet")), "false")
+        self.assertEqual(self.check(default_line(f"{P}x")), "false")
 
     def test_missing_file(self):
         self.assertEqual(self.check(None), "false")
+
+
+class DropForcedS2idle(unittest.TestCase):
+    """The whole removal: the defaults file, update-grub, the generated
+    grub.cfg, and what is said."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+
+    def path(self, name):
+        return os.path.join(self.dir, name)
+
+    def write(self, name, text):
+        with open(self.path(name), "w") as f:
+            f.write(text)
+
+    def read(self, name):
+        with open(self.path(name)) as f:
+            return f.read()
+
+    def apply(self, env=""):
+        """(stdout, number of update-grub runs)."""
+        if os.path.exists(self.path("updates")):
+            os.remove(self.path("updates"))
+        _, out = run(f'set -uo pipefail; T="$1"; REBOOT_REQUIRED=false; {env}' + FAKE_UPDATE_GRUB +
+                     'drop_forced_s2idle "$T/grub" "$T/grub.cfg"\n'
+                     'echo "reboot=$REBOOT_REQUIRED failed=${#FAILED[@]}"', self.dir)
+        return out, self.read("updates").count("ran") if os.path.exists(self.path("updates")) else 0
+
+    def previous_release(self):
+        self.write("grub", default_line(f"quiet {P}"))
+        self.write("grub.cfg", cfg_line(f"quiet {P}"))
+
+    def test_removal_updates_grub_and_asks_for_a_reboot(self):
+        self.previous_release()
+        out, updates = self.apply()
+        self.assertEqual(updates, 1)
+        self.assertIn("OK: Removed the forced s2idle", out)
+        self.assertIn("reboot=true failed=0", out)
+        self.assertEqual(self.read("grub"), default_line("quiet"))
+        self.assertNotIn(P, self.read("grub.cfg"))
+
+    def test_the_second_run_is_a_skip(self):
+        self.previous_release()
+        self.apply()
+        out, updates = self.apply()
+        self.assertEqual(updates, 0)
+        self.assertIn("SKIP: No forced s2idle", out)
+        self.assertIn("reboot=false failed=0", out)
+
+    def test_a_failed_update_grub_is_finished_by_the_next_run(self):
+        self.previous_release()
+        out, _ = self.apply("UPDATE_FAILS=1; ")
+        self.assertIn("FAIL: update-grub", out)
+        self.assertNotIn("OK:", out)
+        self.assertIn("reboot=true failed=1", out)
+        self.assertEqual(self.read("grub"), default_line("quiet"))
+        self.assertIn(P, self.read("grub.cfg"))
+        out, updates = self.apply()
+        self.assertEqual(updates, 1)
+        self.assertNotIn("SKIP:", out)
+        self.assertIn("OK: Removed the forced s2idle", out)
+        self.assertIn("reboot=true failed=0", out)
+        self.assertNotIn(P, self.read("grub.cfg"))
+
+    def test_a_form_it_does_not_edit_is_named_and_left(self):
+        forms = {
+            "single-quoted": f"GRUB_CMDLINE_LINUX_DEFAULT='quiet {P}'\n",
+            "unquoted": f"GRUB_CMDLINE_LINUX_DEFAULT={P}\n",
+            "exported": f'export GRUB_CMDLINE_LINUX_DEFAULT="quiet {P}"\n',
+            "indented": f'  GRUB_CMDLINE_LINUX_DEFAULT="quiet {P}"\n',
+            "continued": f'GRUB_CMDLINE_LINUX_DEFAULT="quiet \\\n{P}"\n',
+            "other variable": f'GRUB_CMDLINE_LINUX="{P}"\n' + default_line("quiet"),
+            "recovery entries": f'GRUB_CMDLINE_LINUX_RECOVERY="single {P}"\n' + default_line("quiet"),
+            "through a variable": f'MODE="{P}"\nGRUB_CMDLINE_LINUX_DEFAULT="quiet $MODE"\n',
+        }
+        for name, text in forms.items():
+            with self.subTest(form=name):
+                self.write("grub", text)
+                self.write("grub.cfg", cfg_line(f"quiet {P}"))
+                out, updates = self.apply()
+                self.assertIn("WARN: ", out)
+                self.assertIn("remove it there, then run: sudo update-grub", out)
+                self.assertNotIn("SKIP:", out)
+                self.assertNotIn("OK:", out)
+                self.assertIn("reboot=false failed=0", out)
+                self.assertEqual(updates, 0)
+                self.assertEqual(self.read("grub"), text)
+
+    def test_a_variable_grub_does_not_use_does_not_stop_the_retry(self):
+        unused = f'GRUB_CMDLINE_LINUX_DEFAULT_OLD="{P}"\n'
+        self.write("grub", default_line(f"quiet {P}") + unused)
+        self.write("grub.cfg", cfg_line(f"quiet {P}"))
+        self.apply("UPDATE_FAILS=1; ")
+        self.assertIn(P, self.read("grub.cfg"))
+        out, updates = self.apply()
+        self.assertEqual(updates, 1)
+        self.assertIn("OK: Removed the forced s2idle", out)
+        self.assertNotIn("WARN:", out)
+        self.assertNotIn(P, self.read("grub.cfg"))
+        self.assertEqual(self.read("grub"), default_line("quiet") + unused)
+
+    def test_a_kernel_line_from_somewhere_else_is_named_without_a_reboot(self):
+        self.write("grub", default_line("quiet"))
+        self.write("grub.cfg", cfg_line(P))
+        out, updates = self.apply(f"CUSTOM_ENTRY={P}; ")
+        self.assertEqual(updates, 1)
+        self.assertIn("WARN: mem_sleep_default=s2idle is still on a kernel line", out)
+        self.assertIn("reboot=false failed=0", out)
+
+    def test_only_kernel_lines_of_grub_cfg_count(self):
+        self.write("grub", default_line("quiet"))
+        self.write("grub.cfg", f"# {P}\n\techo 'linux {P}'\n\tlinux\t/vmlinuz ro {P}x\n")
+        out, updates = self.apply()
+        self.assertEqual(updates, 0)
+        self.assertIn("SKIP:", out)
+
+    def test_no_grub_at_all_is_a_skip(self):
+        out, updates = self.apply()
+        self.assertEqual(updates, 0)
+        self.assertIn("SKIP:", out)
+        self.assertIn("reboot=false failed=0", out)
+
+    def test_a_failed_removal_is_a_failure_and_no_update(self):
+        self.previous_release()
+        out, updates = self.apply("sed() { return 1; }; ")
+        self.assertEqual(updates, 0)
+        self.assertIn("reboot=false failed=1", out)
 
 
 class UpowerTimePolicy(unittest.TestCase):
@@ -227,21 +511,603 @@ class UpowerTimePolicy(unittest.TestCase):
         self.assertEqual(self.apply(None), ("rc=2", None))
 
 
-class SleepConf(unittest.TestCase):
-    """Issue #94: about 1 hibernate resume in 30 fails on this firmware, so
-    hibernate is the fallback, as on a Mac: 3 hours on battery, never on AC,
-    and systemd's own 5% battery floor."""
+class DeepSleepModel(unittest.TestCase):
+    def check(self, text):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        path = os.path.join(d, "product_name")
+        if text is not None:
+            with open(path, "w") as f:
+                f.write(text)
+        return run('set -uo pipefail; if deep_sleep_model "$1"; then echo deep; else echo s2idle; fi',
+                   path)[1].strip()
 
-    def lines(self):
-        text = setup_extract.setup_text()
-        m = re.findall(r"ensure_file /etc/systemd/sleep\.conf \\\n\s*\$'([^']*)'", text)
-        self.assertEqual(len(m), 1)
-        return m[0].split("\\n")
+    def test_the_listed_model_with_the_padding_sysfs_or_firmware_adds(self):
+        for text in ("MacBookAir7,2\n", "MacBookAir7,2", "MacBookAir7,2   \n", "MacBookAir7,2\t\n\n"):
+            with self.subTest(text=text):
+                self.assertEqual(self.check(text), "deep")
 
-    def test_the_file(self):
-        self.assertEqual(self.lines(),
-                         ["[Sleep]", "AllowSuspendThenHibernate=yes", "HibernateDelaySec=3h",
-                          "HibernateOnACPower=no", "MemorySleepMode=s2idle"])
+    def test_anything_else_keeps_s2idle(self):
+        for text in (None, "", "\n", "MacBookPro16,1\n", "MacBookAir7,21\n", "MacBookAir7,1\n",
+                     "xMacBookAir7,2\n", " MacBookAir7,2\n", "MacBookAir7,2 rev\n", "MacBookAir7,\n",
+                     "MacBookAir?,2\n", "*\n", "MacBookAir7,2\nMacBookPro16,1\n"):
+            with self.subTest(text=text):
+                self.assertEqual(self.check(text), "s2idle")
+
+
+DEEP = "[Sleep]\nAllowSuspendThenHibernate=no\nMemorySleepMode=deep\n"
+S2IDLE = ("[Sleep]\nAllowSuspendThenHibernate=yes\nHibernateDelaySec=3h\n"
+          "HibernateOnACPower=no\nMemorySleepMode=s2idle\n")
+FALLBACK = ("[Sleep]\nAllowSuspendThenHibernate=yes\nMemorySleepMode=s2idle\n"
+            "HibernateDelaySec=3h\nHibernateOnACPower=no\n")
+RUN_DROPIN = "run/systemd/sleep.conf.d/90-after-hibernate.conf"
+BOOT_LOG = "Linux version 6.12\nPM: suspend entry (deep)\nPM: suspend exit\n"
+RESUMED = BOOT_LOG + "PM: hibernation: hibernation exit\n"
+
+# systemctl for the section: "enabled" is a file.
+SECTION_SYSTEMCTL = r"""
+SLEEP_ACTION_DIR="$T/sbin" SLEEP_UNIT_DIR="$T/units" LEGACY_SLEEP_HOOK_DIR="$T/system-sleep"
+systemctl() {
+    echo "systemctl $*" >> "$T/calls"
+    case "$1" in
+        is-enabled) [ -f "$T/enabled" ] ;;
+        enable) [ -z "${ENABLE_FAILS:-}" ] && touch "$T/enabled" ;;
+    esac
+}
+"""
+
+
+@unittest.skipUnless(shutil.which("systemd-analyze"), "needs systemd-analyze")
+class SleepModeSection(unittest.TestCase):
+    """setup.sh's own lines, from the fallback's script to the check of what
+    systemd will use, run on a temp tree with the real functions, the real
+    systemd-analyze cat-config, and stubs for the rest."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        os.makedirs(self.path("bin"))
+        os.makedirs(self.path("etc/systemd"))
+        self.model("MacBookAir7,2\n")
+        self.stub("dmesg", "exit 0")
+        self.journal(BOOT_LOG)
+        self.write("grub", default_line("quiet"))
+        self.write("grub.cfg", cfg_line("quiet"))
+
+    def path(self, name):
+        return os.path.join(self.dir, name)
+
+    def write(self, name, text):
+        os.makedirs(os.path.dirname(self.path(name)), exist_ok=True)
+        with open(self.path(name), "w") as f:
+            f.write(text)
+
+    def read(self, name):
+        with open(self.path(name)) as f:
+            return f.read()
+
+    def exists(self, name):
+        return os.path.exists(self.path(name))
+
+    def stub(self, name, body):
+        self.write(f"bin/{name}", "#!/bin/sh\n" + body + "\n")
+        os.chmod(self.path(f"bin/{name}"), 0o755)
+
+    def journal(self, text, rc=0):
+        self.write("journal.log", text)
+        self.stub("journalctl", f'echo "$@" >> "{self.dir}/journalctl-calls"; '
+                                f'cat "{self.dir}/journal.log"; exit {rc}')
+
+    def model(self, text):
+        self.write("product_name", text)
+
+    def previous_release(self):
+        self.write("grub", default_line(f"quiet {P}"))
+        self.write("grub.cfg", cfg_line(f"quiet {P}"))
+        self.write("etc/systemd/sleep.conf", S2IDLE)
+
+    def tree(self):
+        """Every file setup could have touched, with its content."""
+        found = {}
+        for root, _, names in os.walk(self.dir):
+            for name in names:
+                relative = os.path.relpath(os.path.join(root, name), self.dir)
+                if not relative.startswith(("bin/", "calls", "updates", "journalctl-calls", "journal.log")):
+                    found[relative] = self.read(relative)
+        return found
+
+    def apply(self, env=""):
+        for name in ("calls", "updates"):
+            if self.exists(name):
+                os.remove(self.path(name))
+        block = step("AFTER_HIBERNATE_HOOK=$(cat << 'EOF'",
+                     '[ "$sleep_conf_rc" -eq 2 ] || warn_if_sleep_conf_overridden "$SLEEP_CONF"')
+        for old, new in (("/sys/class/dmi/id/product_name", "$T/product_name"),
+                         ("/etc/default/grub", "$T/grub"),
+                         ("/boot/grub/grub.cfg", "$T/grub.cfg"),
+                         ("ensure_file /etc/systemd/sleep.conf ", 'ensure_file "$T/etc/systemd/sleep.conf" '),
+                         ("\nDIR=/run/systemd/sleep.conf.d\n", f"\nDIR={self.dir}/run/systemd/sleep.conf.d\n")):
+            self.assertIn(old, block)
+            block = block.replace(old, new)
+        prelude = ('set -uo pipefail; T="$1"; REBOOT_REQUIRED=false; PATH="$T/bin:$PATH"; '
+                   'systemd-analyze() { command systemd-analyze --root="$T" "$@"; }\n')
+        _, out = run(prelude + env + SECTION_SYSTEMCTL + FAKE_UPDATE_GRUB + block +
+                     'echo "reboot=$REBOOT_REQUIRED failed=${#FAILED[@]}"', self.dir)
+        return out
+
+    def assert_deep(self, out):
+        self.assertEqual(self.read("etc/systemd/sleep.conf"), DEEP)
+        self.assertTrue(self.exists("sbin/s2idle-after-hibernate"))
+        self.assertTrue(self.exists("units/s2idle-after-hibernate.service"))
+        self.assertIn("failed=0", out)
+        self.assertNotIn("WARN:", out)
+
+    def assert_no_safeguards(self):
+        for name in ("sbin", "units", "etc/systemd/system", "run"):
+            self.assertFalse(self.exists(name), name)
+
+    def test_listed_model_upgraded_from_the_last_release(self):
+        self.previous_release()
+        out = self.apply()
+        self.assert_deep(out)
+        self.assertEqual(self.read("grub"), default_line("quiet"))
+        self.assertNotIn(P, self.read("grub.cfg"))
+        self.assertFalse(self.exists(RUN_DROPIN))
+        self.assertIn("reboot=true", out)
+        self.assertIn("OK: systemd: lid close is one deep sleep until opened; no hibernate while asleep", out)
+        self.assertEqual(self.read("journalctl-calls"), "-k -b 0 -q -o cat\n")
+
+    def test_listed_model_rerun_changes_nothing(self):
+        self.previous_release()
+        self.apply()
+        before = self.tree()
+        out = self.apply()
+        self.assertEqual(self.tree(), before)
+        self.assertFalse(self.exists("updates"))
+        self.assertNotIn("daemon-reload", self.read("calls"))
+        self.assertNotIn("OK:", out)
+        self.assertIn("reboot=false failed=0", out)
+        self.assertNotIn("WARN:", out)
+
+    def test_a_boot_that_already_resumed_gets_the_fallback_at_once(self):
+        self.journal(RESUMED)  # dmesg, stubbed empty of it, no longer has the line
+        out = self.apply()
+        self.assert_deep(out)
+        self.assertEqual(self.read(RUN_DROPIN), FALLBACK)
+        self.assertIn("INFO: This boot has resumed from hibernate", out)
+
+    def test_a_journal_that_cannot_tell_means_the_fallback(self):
+        for name, log, rc in (("unreadable", BOOT_LOG, 1), ("empty", "", 0),
+                              ("start of the boot gone", "PM: suspend exit\n", 0)):
+            with self.subTest(journal=name):
+                shutil.rmtree(self.path("run"), ignore_errors=True)
+                self.journal(log, rc)
+                out = self.apply()
+                self.assertEqual(self.read(RUN_DROPIN), FALLBACK)
+                self.assertIn("WARN: Cannot read this whole boot's kernel log", out)
+
+    def assert_kept_s2idle(self, out, grub_before):
+        self.assertEqual(self.read("etc/systemd/sleep.conf"), S2IDLE)
+        self.assertEqual((self.read("grub"), self.read("grub.cfg")), grub_before)
+        self.assertFalse(self.exists("updates"))
+        self.assertIn("deep sleep NOT switched on", out)
+        self.assertIn("failed=1", out)
+
+    def test_no_fallback_action_no_deep_sleep(self):
+        for before in (None, S2IDLE, DEEP):
+            with self.subTest(before=before):
+                self.previous_release()
+                os.remove(self.path("etc/systemd/sleep.conf"))
+                if before:
+                    self.write("etc/systemd/sleep.conf", before)
+                grub = self.read("grub"), self.read("grub.cfg")
+                self.assert_kept_s2idle(self.apply("ENABLE_FAILS=1; "), grub)
+
+    def test_an_unwritable_fallback_script_also_keeps_deep_sleep_off(self):
+        self.previous_release()
+        os.makedirs(self.path("sbin"))
+        os.chmod(self.path("sbin"), 0o555)
+        self.addCleanup(os.chmod, self.path("sbin"), 0o755)
+        if os.geteuid() == 0:
+            self.skipTest("root can write a read-only directory")
+        grub = self.read("grub"), self.read("grub.cfg")
+        self.assert_kept_s2idle(self.apply(), grub)
+
+    def test_a_fallback_needed_now_and_not_writable_keeps_deep_sleep_off(self):
+        self.previous_release()
+        self.journal(RESUMED)
+        self.write("run", "a file where a directory goes\n")
+        grub = self.read("grub"), self.read("grub.cfg")
+        self.assert_kept_s2idle(self.apply(), grub)
+
+    def effective(self):
+        """Each setting systemd reads from the test tree, last one winning."""
+        listing = subprocess.run(["systemd-analyze", f"--root={self.dir}", "cat-config", "systemd/sleep.conf"],
+                                 capture_output=True, text=True, timeout=60, check=True).stdout
+        return dict(line.split("=", 1) for line in listing.splitlines()
+                    if "=" in line and not line.startswith(("#", ";")))
+
+    def test_the_two_files_together(self):
+        """Deep sleep disallows suspend-then-hibernate, so that logind runs a
+        plain suspend; the fallback's drop-in, read after it, allows it again."""
+        self.apply()
+        deep = self.effective()
+        self.assertEqual((deep["AllowSuspendThenHibernate"], deep["MemorySleepMode"]), ("no", "deep"))
+        self.assertNotIn("HibernateDelaySec", deep)
+        self.journal(RESUMED)
+        self.apply()
+        resumed = self.effective()
+        self.assertEqual((resumed["AllowSuspendThenHibernate"], resumed["MemorySleepMode"],
+                          resumed["HibernateDelaySec"]), ("yes", "s2idle", "3h"))
+
+    def test_the_five_line_file_of_an_earlier_commit_is_brought_up_to_date(self):
+        self.write("etc/systemd/sleep.conf",
+                   "[Sleep]\nAllowSuspendThenHibernate=yes\nMemorySleepMode=deep\nHibernateDelaySec=7d\n"
+                   "HibernateOnACPower=no\nSuspendEstimationSec=1h\n")
+        self.assert_deep(self.apply())
+
+    def test_an_overriding_file_is_named_and_left(self):
+        self.write("etc/systemd/sleep.conf.d/50-mine.conf", "[Sleep]\nMemorySleepMode=s2idle\n")
+        out = self.apply()
+        warning = [l for l in out.splitlines() if l.startswith("WARN:")]
+        self.assertEqual(len(warning), 1, out)
+        self.assertIn("etc/systemd/sleep.conf.d/50-mine.conf sets MemorySleepMode=s2idle", warning[0])
+        self.assertIn("failed=0", out)
+        self.assertEqual(self.read("etc/systemd/sleep.conf.d/50-mine.conf"), "[Sleep]\nMemorySleepMode=s2idle\n")
+
+    def test_unlisted_model_as_the_last_release_left_it_is_untouched(self):
+        self.model("MacBookPro16,1\n")
+        self.previous_release()
+        before = self.tree()
+        out = self.apply()
+        self.assertEqual(self.tree(), before)
+        self.assertFalse(self.exists("updates"))
+        self.assertIn("reboot=false failed=0", out)
+        self.assertNotIn("OK:", out)
+        self.assertNotIn("WARN:", out)
+        self.assertIn("SKIP: s2idle kernel parameter already set", out)
+        self.assertEqual(out.count("Deep sleep is not switched on for this model"), 1)
+
+    def test_unlisted_model_on_a_fresh_install(self):
+        for name, text in (("another model", "MacBookPro16,1\n"), ("a longer name", "MacBookAir7,21\n"),
+                           ("empty", ""), ("unreadable", None)):
+            with self.subTest(name):
+                self.setUp()
+                if text is None:
+                    os.remove(self.path("product_name"))
+                else:
+                    self.model(text)
+                out = self.apply()
+                self.assertEqual(self.read("etc/systemd/sleep.conf"), S2IDLE)
+                self.assertEqual(self.read("grub"), default_line(f"quiet {P}"))
+                self.assertIn(P, self.read("grub.cfg"))
+                self.assert_no_safeguards()
+                self.assertFalse(self.exists("journalctl-calls"))
+                self.assertIn("reboot=true failed=0", out)
+
+    def test_listed_model_with_padding_in_the_name(self):
+        for text in ("MacBookAir7,2", "MacBookAir7,2  \n"):
+            with self.subTest(text=text):
+                self.setUp()
+                self.model(text)
+                self.previous_release()
+                self.assert_deep(self.apply())
+                self.assertEqual(self.read("grub"), default_line("quiet"))
+
+
+class SleepConfOverride(unittest.TestCase):
+    """The warning when another file decides a setting setup.sh wrote. S2IDLE
+    holds one setting of each kind systemd-sleep reads here."""
+
+    MAIN = "# /etc/systemd/sleep.conf\n" + S2IDLE
+    OTHER = "/etc/systemd/sleep.conf.d/50-a.conf"
+    QUIET = ["rc=0 failed=0"]
+
+    def warn(self, listing, content=S2IDLE):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        path = os.path.join(d, "listing")
+        with open(path, "w") as f:
+            f.write(listing)
+        return run('set -uo pipefail; L="$1"; systemd-analyze() { cat "$L"; }\n'
+                   'warn_if_sleep_conf_overridden "$2"; echo "rc=$? failed=${#FAILED[@]}"',
+                   path, content.rstrip("\n"))[1].splitlines()
+
+    def other(self, *lines, file=OTHER):
+        return f"\n# {file}\n[Sleep]\n" + "".join(line + "\n" for line in lines)
+
+    def override(self, *lines):
+        return self.warn(self.MAIN + self.other(*lines))
+
+    def message(self, key, got, want, file=OTHER):
+        return (f"WARN: {file} sets {key}={got}, which overrides the {key}={want} "
+                "just written to /etc/systemd/sleep.conf")
+
+    def test_no_other_file_no_warning(self):
+        self.assertEqual(self.warn(self.MAIN), self.QUIET)
+
+    def test_an_override_of_each_key_is_named(self):
+        cases = (("AllowSuspendThenHibernate", "no", "yes"), ("HibernateDelaySec", "7d", "3h"),
+                 ("HibernateOnACPower", "yes", "no"), ("MemorySleepMode", "deep", "s2idle"))
+        self.assertEqual([key for key, _, _ in cases],
+                         [line.split("=")[0] for line in S2IDLE.splitlines()[1:]])
+        for key, got, want in cases:
+            with self.subTest(key=key):
+                self.assertEqual(self.override(f"{key}={got}"),
+                                 [self.message(key, got, want), "rc=0 failed=0"])
+
+    def test_suspend_then_hibernate_allowed_again_is_named(self):
+        out = self.warn("# /etc/systemd/sleep.conf\n" + DEEP + self.other("AllowSuspendThenHibernate=yes"), DEEP)
+        self.assertEqual(out, [self.message("AllowSuspendThenHibernate", "yes", "no"), "rc=0 failed=0"])
+
+    def test_each_file_is_named_for_its_own_setting(self):
+        second = "/run/systemd/sleep.conf.d/60-b.conf"
+        out = self.warn(self.MAIN + self.other("MemorySleepMode=deep")
+                        + self.other("HibernateDelaySec=1h", file=second))
+        self.assertEqual(out, [self.message("HibernateDelaySec", "1h", "3h", second),
+                               self.message("MemorySleepMode", "deep", "s2idle"), "rc=0 failed=0"])
+
+    def test_an_empty_assignment(self):
+        # It resets these, so systemd goes back to its own default: the kernel's
+        # sleep mode, and suspend-then-hibernate allowed.
+        self.assertEqual(self.override("  MemorySleepMode = "),
+                         [self.message("MemorySleepMode", "", "s2idle"), "rc=0 failed=0"])
+        self.assertEqual(self.override("AllowSuspendThenHibernate="), self.QUIET)
+        out = self.warn("# /etc/systemd/sleep.conf\n" + DEEP + self.other("AllowSuspendThenHibernate="), DEEP)
+        self.assertEqual(out, [self.message("AllowSuspendThenHibernate", "", "no"), "rc=0 failed=0"])
+        # It is ignored for a time span or HibernateOnACPower, which keep their value.
+        for key in ("HibernateDelaySec", "HibernateOnACPower"):
+            with self.subTest(key=key):
+                self.assertEqual(self.override(f"{key}="), self.QUIET)
+
+    def test_a_boolean_systemd_cannot_read_is_dropped(self):
+        self.assertEqual(self.override("AllowSuspendThenHibernate=maybe", "HibernateOnACPower=2"), self.QUIET)
+        self.assertEqual(self.override("AllowSuspendThenHibernate=no", "AllowSuspendThenHibernate=maybe"),
+                         [self.message("AllowSuspendThenHibernate", "no", "yes"), "rc=0 failed=0"])
+
+    def test_the_same_boolean_spelled_differently(self):
+        self.assertEqual(self.override("AllowSuspendThenHibernate=True", "HibernateOnACPower=off"), self.QUIET)
+
+    def test_the_last_setting_wins(self):
+        out = self.warn(self.MAIN + self.other("MemorySleepMode=deep")
+                        + self.other(" MemorySleepMode = s2idle ", file="/etc/systemd/sleep.conf.d/60-b.conf"))
+        self.assertEqual(out, self.QUIET)
+
+    def test_comments_and_the_fallbacks_own_dropin_do_not_count(self):
+        out = self.warn(self.MAIN + "#MemorySleepMode=deep\n; HibernateDelaySec=1h\n\n# /" + RUN_DROPIN
+                        + "\n[Sleep]\nMemorySleepMode=deep\nHibernateDelaySec=1h\n")
+        self.assertEqual(out, self.QUIET)
+
+    def test_nothing_to_read_is_said(self):
+        out = self.warn("")
+        self.assertEqual(len(out), 2, out)
+        self.assertIn("WARN: Could not check which sleep settings", out[0])
+        self.assertEqual(out[1], "rc=0 failed=0")
+
+
+AFTER_HIBERNATE = setup_extract.heredoc(r"^AFTER_HIBERNATE_HOOK=\$\(cat << 'EOF'$", "EOF")
+MARKER = "[ 5012.345678] PM: hibernation: hibernation exit\n"
+NO_MARKER = ("[    0.000000] Linux version 6.12\n[  100.000000] PM: suspend entry (deep)\n"
+             "[  160.000000] PM: suspend exit\n[  200.000000] PM: hibernation: hibernation entry\n")
+
+
+class SleepAfterHibernate(unittest.TestCase):
+    """The sleep action that brings back s2idle once this boot has resumed
+    from hibernate. The script setup.sh writes is run as a program, with a
+    stub dmesg first on PATH. Its one change for the test is the line naming
+    the drop-in directory, pointed into a temp directory: the script stays
+    free of any override a root service could be steered with."""
+
+    DIR_LINE = "DIR=/run/systemd/sleep.conf.d\n"
+    DROPIN = FALLBACK
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        self.run_dir = os.path.join(self.dir, "run", "systemd")
+        self.confd = os.path.join(self.run_dir, "sleep.conf.d")
+        self.path = os.path.join(self.confd, "90-after-hibernate.conf")
+        self.bin = os.path.join(self.dir, "bin")
+        os.makedirs(self.run_dir)
+        os.makedirs(self.bin)
+        self.assertEqual(AFTER_HIBERNATE.count(self.DIR_LINE), 1)
+        self.script = os.path.join(self.dir, "action")
+        with open(self.script, "w") as f:
+            f.write(AFTER_HIBERNATE.replace(self.DIR_LINE, f"DIR={shlex.quote(self.confd)}\n"))
+        os.chmod(self.script, 0o755)
+        self.kernel_log(NO_MARKER)
+
+    def stub(self, name, body):
+        with open(os.path.join(self.bin, name), "w") as f:
+            f.write("#!/bin/sh\n" + body + "\n")
+        os.chmod(os.path.join(self.bin, name), 0o755)
+
+    def kernel_log(self, text, rc=0):
+        log = os.path.join(self.dir, "dmesg.log")
+        with open(log, "w") as f:
+            f.write(text)
+        self.stub("dmesg", f"cat {shlex.quote(log)}; exit {rc}")
+
+    def act(self, when="post", command=None):
+        env = dict(os.environ, PATH=self.bin + ":/usr/bin:/bin")
+        return subprocess.run(command or [self.script, when], env=env, capture_output=True,
+                              text=True, timeout=30).returncode
+
+    def files(self):
+        return sorted(os.listdir(self.confd)) if os.path.isdir(self.confd) else []
+
+    def read(self):
+        with open(self.path) as f:
+            return f.read()
+
+    def read_only(self, directory):
+        os.chmod(directory, 0o555)
+        self.addCleanup(os.chmod, directory, 0o755)
+        if os.geteuid() == 0:
+            self.skipTest("root can write a read-only directory")
+
+    def test_a_hibernate_resume_writes_the_dropin_before_and_after_sleep(self):
+        self.kernel_log(NO_MARKER + MARKER + "[ 5013.000000] wlp2s0: associated\n")
+        for when in ("pre", "post"):
+            with self.subTest(when=when):
+                shutil.rmtree(self.confd, ignore_errors=True)
+                self.assertEqual(self.act(when), 0)
+                self.assertEqual(self.files(), ["90-after-hibernate.conf"])
+                self.assertEqual(self.read(), self.DROPIN)
+                self.assertEqual(os.stat(self.path).st_mode & 0o777, 0o644)
+
+    def test_no_hibernate_resume_writes_nothing(self):
+        for when in ("pre", "post"):
+            with self.subTest(when=when):
+                self.assertEqual(self.act(when), 0)
+                self.assertFalse(os.path.exists(self.confd))
+
+    def test_a_second_wake_leaves_the_file_alone(self):
+        self.kernel_log(MARKER)
+        self.act("post")
+        before = os.stat(self.path)
+        for when in ("pre", "post"):
+            self.assertEqual(self.act(when), 0)
+        after = os.stat(self.path)
+        self.assertEqual((after.st_ino, after.st_mtime_ns), (before.st_ino, before.st_mtime_ns))
+        self.assertEqual(self.read(), self.DROPIN)
+        self.assertEqual(self.files(), ["90-after-hibernate.conf"])
+
+    def test_the_dropin_stays_when_the_marker_has_left_the_log(self):
+        self.kernel_log(MARKER)
+        self.act("post")
+        self.kernel_log(NO_MARKER)
+        self.assertEqual(self.act("pre"), 0)
+        self.assertEqual(self.read(), self.DROPIN)
+
+    def test_a_kernel_log_that_cannot_be_read_means_the_fallback(self):
+        for log, rc in ((NO_MARKER, 1), ("", 1), ("", 0)):
+            for when in ("pre", "post"):
+                with self.subTest(log=log[:10], rc=rc, when=when):
+                    shutil.rmtree(self.confd, ignore_errors=True)
+                    self.kernel_log(log, rc=rc)
+                    r = subprocess.run([self.script, when], capture_output=True, text=True, timeout=30,
+                                       env=dict(os.environ, PATH=self.bin + ":/usr/bin:/bin"))
+                    self.assertEqual(r.returncode, 0)
+                    self.assertEqual(r.stderr, "s2idle-after-hibernate: cannot read the kernel log, "
+                                               "falling back to s2idle\n")
+                    self.assertEqual(self.read(), self.DROPIN)
+
+    def test_fallback_writes_without_looking(self):
+        self.stub("dmesg", f"touch {shlex.quote(self.dir)}/looked; exit 1")
+        self.assertEqual(self.act("fallback"), 0)
+        self.assertEqual(self.read(), self.DROPIN)
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "looked")))
+
+    def test_anything_else_at_the_path_is_replaced(self):
+        """Whatever the log says: something there that is not the settings."""
+        elsewhere = os.path.join(self.dir, "elsewhere")
+        with open(elsewhere, "w") as f:
+            f.write("[Sleep]\n")
+        cases = {
+            "empty file": lambda: open(self.path, "w").close(),
+            "an earlier commit's settings": lambda: self.put(
+                "[Sleep]\nMemorySleepMode=s2idle\nHibernateDelaySec=3h\nHibernateOnACPower=no\n"
+                "SuspendEstimationSec=30min\n"),
+            "half a file": lambda: self.put("[Sleep]\nMemorySleepMo"),
+            "link to /dev/null": lambda: os.symlink("/dev/null", self.path),
+            "link to another file": lambda: os.symlink(elsewhere, self.path),
+            "dangling link": lambda: os.symlink(self.path + ".nope", self.path),
+            "a pipe": lambda: os.mkfifo(self.path),
+        }
+        for name, make in cases.items():
+            for when in ("pre", "post", "fallback"):
+                with self.subTest(name, when=when):
+                    shutil.rmtree(self.confd, ignore_errors=True)
+                    os.makedirs(self.confd)
+                    make()
+                    self.assertEqual(self.act(when), 0)
+                    self.assertFalse(os.path.islink(self.path))
+                    self.assertTrue(os.path.isfile(self.path))
+                    self.assertEqual(self.read(), self.DROPIN)
+                    self.assertEqual(self.files(), ["90-after-hibernate.conf"])
+        with open(elsewhere) as f:
+            self.assertEqual(f.read(), "[Sleep]\n", "wrote through the link")
+
+    def put(self, text):
+        with open(self.path, "w") as f:
+            f.write(text)
+
+    def test_a_directory_at_the_path_fails_and_is_left(self):
+        os.makedirs(self.path)
+        for when in ("pre", "post", "fallback"):
+            with self.subTest(when=when):
+                self.assertNotEqual(self.act(when), 0)
+                self.assertEqual(self.files(), ["90-after-hibernate.conf"])
+                self.assertEqual(os.listdir(self.path), [])
+
+    def test_a_link_to_a_directory_is_replaced_not_followed(self):
+        target = os.path.join(self.dir, "a-directory")
+        os.makedirs(target)
+        os.makedirs(self.confd)
+        os.symlink(target, self.path)
+        self.assertEqual(self.act("fallback"), 0)
+        self.assertFalse(os.path.islink(self.path))
+        self.assertEqual(self.read(), self.DROPIN)
+        self.assertEqual(os.listdir(target), [])
+
+    def test_a_folder_that_cannot_be_made_fails(self):
+        self.kernel_log(MARKER)
+        self.read_only(self.run_dir)
+        for when in ("pre", "post"):
+            self.assertNotEqual(self.act(when), 0)
+        self.assertEqual(os.listdir(self.run_dir), [])
+
+    def test_a_folder_that_cannot_be_written_fails_with_nothing_left(self):
+        self.kernel_log(MARKER)
+        os.makedirs(self.confd)
+        self.read_only(self.confd)
+        for when in ("pre", "post"):
+            self.assertNotEqual(self.act(when), 0)
+        self.assertEqual(self.files(), [])
+
+    def test_a_write_cut_short_leaves_nothing(self):
+        """A file size limit of zero: the temp file is made, then writing to
+        it fails, as on a full disk."""
+        self.kernel_log(MARKER)
+        limited = ["bash", "-c", 'trap "" XFSZ; ulimit -f 0; exec "$0" post', self.script]
+        self.assertNotEqual(self.act(command=limited), 0)
+        self.assertTrue(os.path.isdir(self.confd))
+        self.assertEqual(self.files(), [])
+
+    def test_a_failed_rename_leaves_nothing(self):
+        self.kernel_log(MARKER)
+        self.stub("mv", "exit 1")
+        self.assertNotEqual(self.act(), 0)
+        self.assertEqual(self.files(), [])
+
+    def test_the_drop_in_directory_in_production(self):
+        self.assertIn("\n" + self.DIR_LINE + "DROPIN=$DIR/90-after-hibernate.conf\n", AFTER_HIBERNATE)
+
+    @unittest.skipUnless(shutil.which("systemd-analyze"), "needs systemd-analyze")
+    def test_systemd_reads_it_after_the_etc_files(self):
+        """systemd's own listing of the sleep config, on a tree with the file
+        setup.sh writes, a drop-in of the user's and this one: the later a
+        file is listed, the more it counts."""
+        self.kernel_log(MARKER)
+        self.act()
+        etc = os.path.join(self.dir, "etc", "systemd")
+        os.makedirs(os.path.join(etc, "sleep.conf.d"))
+        for name in ("sleep.conf", os.path.join("sleep.conf.d", "50-user.conf")):
+            with open(os.path.join(etc, name), "w") as f:
+                f.write("[Sleep]\nMemorySleepMode=deep\n")
+        r = subprocess.run(["systemd-analyze", f"--root={self.dir}", "cat-config", "systemd/sleep.conf"],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        listed = [os.path.relpath(l[2:], self.dir) for l in r.stdout.splitlines()
+                  if l.startswith("# /") and l.endswith(".conf")]
+        self.assertEqual(listed, ["etc/systemd/sleep.conf", "etc/systemd/sleep.conf.d/50-user.conf",
+                                  "run/systemd/sleep.conf.d/90-after-hibernate.conf"])
+
+    @unittest.skipUnless(shutil.which("shellcheck"), "needs shellcheck")
+    def test_the_script_passes_shellcheck(self):
+        r = subprocess.run(["shellcheck", self.script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
 
 class SleepKeepsSessionsUnfrozen(unittest.TestCase):
@@ -567,7 +1433,8 @@ systemctl() {
     def test_setup_never_writes_into_the_unread_hook_directory(self):
         text = setup_extract.setup_text()
         self.assertNotRegex(text, r"(ensure_file|tee|cp|install) +\S*/etc/systemd/system-sleep/")
-        for name, var in (("touchpad-resume", "TOUCHPAD_RESUME_HOOK"), ("kbd-backlight-suspend", "KBD_SUSPEND_HOOK")):
+        for name, var in (("touchpad-resume", "TOUCHPAD_RESUME_HOOK"), ("kbd-backlight-suspend", "KBD_SUSPEND_HOOK"),
+                          ("s2idle-after-hibernate", "AFTER_HIBERNATE_HOOK")):
             with self.subTest(name=name):
                 self.assertIn(f'install_sleep_action {name} "${var}" ', text)
 

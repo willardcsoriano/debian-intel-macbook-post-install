@@ -245,10 +245,183 @@ vscode_source_ok() {
     [ -n "$keyring" ] && gpg --show-keys "$keyring" > /dev/null 2>&1
 }
 
+# The models that get deep sleep on a closed lid: those it has been seen to
+# wake on, matched on the whole DMI product name. Every other Intel MacBook
+# keeps s2idle. The reports for other models are mixed:
+# https://github.com/basecamp/omarchy/issues/1840 (Arch, mostly 2018-2020
+# models with a T2 chip) has machines that did not wake, some still after its
+# change to s2idle, and a 2017 and a 2015 MacBook that did after it.
+# Returns 1 when the name can't be read.
+deep_sleep_model() {
+    local name
+    name=$(cat "$1" 2>/dev/null) || return 1
+    name=${name%"${name##*[![:space:]]}"}
+    case $name in
+        "MacBookAir7,2") return 0 ;;
+    esac
+    return 1
+}
+
 # s2idle is on GRUB's active default kernel command line (not a comment,
 # not another variable).
 grub_has_s2idle() {
     grep -qE '^GRUB_CMDLINE_LINUX_DEFAULT="[^"]*\bmem_sleep_default=s2idle\b' "$1" 2>/dev/null
+}
+
+# Where deep sleep is switched on, mem_sleep_default=s2idle, which earlier
+# versions added to GRUB's default kernel command line, comes off again: only
+# as a whole parameter, and only inside
+# the quotes of the active GRUB_CMDLINE_LINUX_DEFAULT="..." line, without
+# leaving a doubled or stray space. Returns 0 = removed now, 1 = not there,
+# 2 = failed.
+grub_drop_s2idle() {
+    local file=$1 rc=0
+    local param='mem_sleep_default=s2idle'
+    local present="^GRUB_CMDLINE_LINUX_DEFAULT=\"([^\"]*[[:space:]])?${param}([[:space:]][^\"]*)?\""
+    [ -e "$file" ] || return 1
+    grep -qE "$present" "$file" || rc=$?
+    [ "$rc" -eq 1 ] && return 1
+    [ "$rc" -eq 0 ] || return 2
+    # In turn: the parameter first in the value, last in it, in the middle;
+    # then again, in case it was there twice.
+    sudo sed -i -E -e ':again' \
+        -e "s/^(GRUB_CMDLINE_LINUX_DEFAULT=\")[[:space:]]*${param}([[:space:]]+|(\"))/\\1\\3/" \
+        -e "s/^(GRUB_CMDLINE_LINUX_DEFAULT=\"([^\"]*[^\"[:space:]])?)[[:space:]]+${param}[[:space:]]*\"/\\1\"/" \
+        -e "s/^(GRUB_CMDLINE_LINUX_DEFAULT=\"[^\"]*[[:space:]])${param}[[:space:]]+/\\1/" \
+        -e 't again' "$file" || return 2
+    rc=0
+    grep -qE "$present" "$file" || rc=$?
+    [ "$rc" -eq 1 ] || return 2
+}
+
+# The parameter is on a kernel line of the generated grub.cfg, which only root
+# can read.
+grub_cfg_has_s2idle() {
+    sudo grep -qE '^[[:space:]]*linux[[:space:]](.*[[:space:]])?mem_sleep_default=s2idle([[:space:]]|$)' "$1" 2>/dev/null
+}
+
+# FILE itself puts the parameter on a kernel line, in whatever form. It is
+# read as grub-mkconfig reads it, by sourcing it, so a variable GRUB does not
+# use does not count.
+grub_sets_s2idle() {
+    # shellcheck disable=SC2016  # expanded by the inner shell
+    env -i sh -c 'set -f
+        . "$1" >/dev/null 2>&1
+        for word in $GRUB_CMDLINE_LINUX $GRUB_CMDLINE_LINUX_DEFAULT $GRUB_CMDLINE_LINUX_RECOVERY; do
+            [ "$word" = mem_sleep_default=s2idle ] && exit 0
+        done
+        exit 1' sh "$1" 2>/dev/null
+}
+
+# Take the forced s2idle off GRUB's defaults FILE and out of the grub.cfg CFG
+# generated from it. update-grub runs while either still has it, so a run
+# where update-grub failed is finished by the next. A form of the setting that
+# grub_drop_s2idle does not edit is left alone and named.
+drop_forced_s2idle() {
+    local file=$1 cfg=$2 rc=0 still_set=false stale=false
+    grub_drop_s2idle "$file" || rc=$?
+    if [ "$rc" -eq 2 ]; then
+        print_fail "Removing mem_sleep_default=s2idle from $file"
+        FAILED+=("GRUB sleep parameter")
+        return 2
+    fi
+    grub_sets_s2idle "$file" && still_set=true
+    grub_cfg_has_s2idle "$cfg" && stale=true
+    if [ "$rc" -eq 0 ] || { $stale && ! $still_set; }; then
+        [ "$rc" -eq 0 ] && REBOOT_REQUIRED=true
+        if ! sudo update-grub >>"$LOG_FILE" 2>&1; then
+            print_fail "update-grub after removing the s2idle kernel parameter (see $LOG_FILE; run: sudo update-grub)"
+            FAILED+=("update-grub")
+            return 2
+        fi
+        if ! grub_cfg_has_s2idle "$cfg"; then
+            REBOOT_REQUIRED=true
+            print_ok "Removed the forced s2idle kernel parameter (takes full effect after reboot)"
+        elif ! $still_set; then
+            print_warning "mem_sleep_default=s2idle is still on a kernel line of $cfg: something besides $file puts it there (see /etc/default/grub.d and /etc/grub.d)"
+        fi
+    elif ! $still_set; then
+        print_skip "No forced s2idle kernel parameter"
+    fi
+    if $still_set; then
+        print_warning "$file still sets mem_sleep_default=s2idle in a form this script does not edit: remove it there, then run: sudo update-grub"
+    fi
+}
+
+# The sleep action reads the kernel's ring buffer, which forgets. A hibernate
+# resume from earlier in this boot is looked for in the journal, and if it is
+# there, or the journal can't tell, ACTION writes its fallback at once.
+# Returns 2 only when that fallback is needed and could not be written.
+fall_back_if_already_resumed() {
+    local action=$1 log
+    # "Linux version" is the first kernel line of a boot: without it the
+    # journal no longer holds the whole boot.
+    if log=$(sudo timeout 30 journalctl -k -b 0 -q -o cat 2>/dev/null) && [[ $log == *"Linux version "* ]]; then
+        [[ $log == *"PM: hibernation: hibernation exit"* ]] || return 0
+        print_info "This boot has resumed from hibernate: sleep stays s2idle until the next restart"
+    else
+        print_warning "Cannot read this whole boot's kernel log from the journal: sleep stays s2idle until the next restart"
+    fi
+    if ! sudo "$action" fallback >>"$LOG_FILE" 2>&1; then
+        print_fail "Writing the s2idle fallback for this boot"
+        FAILED+=("s2idle fallback for this boot")
+        return 2
+    fi
+}
+
+# Another sleep.conf file can override the one setup.sh writes. Name each
+# setting of CONTENT that systemd will not use as written: cat-config lists the
+# files in the order they apply, so the last value systemd can read wins. The
+# fallback's own drop-in is left out, since it overrides on purpose.
+warn_if_sleep_conf_overridden() {
+    local found line
+    found=$(systemd-analyze cat-config systemd/sleep.conf 2>/dev/null | WANT=$1 awk '
+        function trim(s) { sub(/^[[:space:]]+/, "", s); sub(/[[:space:]]+$/, "", s); return s }
+        function bool(s) {
+            s = tolower(s)
+            if (s ~ /^(1|yes|y|true|t|on)$/) return "yes"
+            if (s ~ /^(0|no|n|false|f|off)$/) return "no"
+            return ""
+        }
+        # systemd 257 keeps the earlier value when it cannot read a boolean or
+        # a time span. An empty Allow...= or MemorySleepMode= resets it.
+        # A reset Allow...= means yes, unless suspend or hibernation is off.
+        function taken(key, value) {
+            if (key ~ /^Allow/) return value == "" || bool(value) != ""
+            if (key == "HibernateOnACPower") return bool(value) != ""
+            if (key ~ /Sec$/) return value != ""
+            return 1
+        }
+        BEGIN {
+            lines = split(ENVIRON["WANT"], line, "\n")
+            for (i = 1; i <= lines; i++) {
+                at = index(line[i], "=")
+                if (!at) continue
+                order[++keys] = substr(line[i], 1, at - 1)
+                want[order[keys]] = substr(line[i], at + 1)
+            }
+        }
+        /^# \/.*\.conf$/ { file = substr($0, 3); next }
+        file ~ /\/run\/systemd\/sleep\.conf\.d\/90-after-hibernate\.conf$/ { next }
+        (at = index($0, "=")) {
+            key = trim(substr($0, 1, at - 1))
+            value = trim(substr($0, at + 1))
+            if ((key in want) && taken(key, value)) { got[key] = value; from[key] = file }
+        }
+        END {
+            for (i = 1; i <= keys; i++) {
+                key = order[i]
+                if (!(key in got)) { unread = 1; continue }
+                now = (key ~ /^Allow/ && got[key] == "") ? "yes" : got[key]
+                if (now == want[key] || (bool(want[key]) != "" && bool(now) == bool(want[key]))) continue
+                printf "%s sets %s=%s, which overrides the %s=%s just written to /etc/systemd/sleep.conf\n",
+                    from[key], key, got[key], key, want[key]
+            }
+            if (unread) print "Could not check which sleep settings systemd will use (systemd-analyze cat-config systemd/sleep.conf)"
+        }')
+    while IFS= read -r line; do
+        [ -z "$line" ] || print_warning "$line"
+    done <<<"$found"
 }
 
 # UPower's low-battery policy (CriticalPowerAction) goes by time remaining,
@@ -2035,7 +2208,7 @@ install_pkg "cheese" "Cheese (webcam test app)"
 # BATTERY AND POWER MANAGEMENT
 # ─────────────────────────────────────────────
 print_header "Battery and Power Management"
-echo -e "  ${CYAN}Configuring power behavior (suspend + automatic hibernate).${NC}\n"
+echo -e "  ${CYAN}Configuring power behavior (lid sleep and hibernate).${NC}\n"
 
 # XFCE (user input layer)
 install_pkg "xfce4-battery-plugin" "Battery indicator plugin"
@@ -2052,36 +2225,116 @@ xfconf_set -c xfce4-power-manager -p /xfce4-power-manager/lock-screen-suspend-hi
 xfconf_set -c xfce4-power-manager -p /xfce4-power-manager/logind-handle-lid-switch -s true --create -t bool
 print_ok "XFCE configured — lid handling delegated to logind"
 
-# kernel (suspend mechanism layer)
-# Intel MacBooks (Broadwell, e.g. MacBookAir7,2) default to deep/S3 suspend,
-# which enters fine but stopped resuming reliably (on one MacBookAir7,2 the last
-# 4 of 42 tries in May 2026 failed) — the machine is dead on lid-open until a
-# hard power-off. Force s2idle (suspend-to-idle), which resumes reliably on this
-# firmware. See https://github.com/basecamp/omarchy/issues/1840
-if ! grub_has_s2idle /etc/default/grub; then
-    print_info "Forcing s2idle suspend via kernel parameter (deep/S3 won't resume on this hardware)..."
-    sudo sed -i 's/^\(GRUB_CMDLINE_LINUX_DEFAULT="[^"]*\)"/\1 mem_sleep_default=s2idle"/' /etc/default/grub
-    sudo update-grub
-    print_ok "Kernel set to s2idle suspend (takes full effect after reboot)"
-    REBOOT_REQUIRED=true
+# kernel and systemd (suspend mechanism and power policy layers)
+# On the models deep sleep (S3, suspend to RAM) has been seen to wake on
+# (deep_sleep_model), a closed lid is one deep sleep until it is opened: no
+# timer, and no hibernate while asleep, so a battery that runs flat loses the
+# session. Other models keep s2idle with suspend-then-hibernate, as earlier
+# releases set it.
+#
+# No timer, because of what happened on 2026-12-31: suspend-then-hibernate woke
+# this laptop from deep sleep to check the battery, suspended it again 0.3 s
+# later, and that sleep never woke. It suspends again after every timer wake
+# that does not end in hibernate (docs/sleep-and-hibernate.md). A low-battery
+# guard is issue #111.
+#
+# How: logind's lid action stays suspend-then-hibernate (below). With
+# AllowSuspendThenHibernate=no, systemd reports that operation unsupported and
+# logind runs a regular suspend instead (systemd 257.13, read 2027-01-01:
+# src/login/logind-action.c, handle_action_sleep_execute;
+# src/shared/sleep-config.c, sleep_supported_internal). Not yet observed on
+# hardware (2027-01-01).
+#
+# Deep sleep has also failed to wake after a hibernate resume (4 of 18 in the
+# kernel journal of April-May 2026, counted 2026-12-31), and UPower's critical
+# action while awake can still lead to one. So deep sleep is switched on only
+# with the after-hibernate fallback in place, the sleep action below:
+# once the kernel log shows a hibernate resume, it writes a drop-in that brings
+# back s2idle and suspend-then-hibernate until the next restart (/run is
+# emptied at boot). The kernel prints the same line when a hibernate fails
+# without powering off; falling back then too is intended. It runs before each
+# sleep, and again after the wake unless that first run failed (systemd runs
+# ExecStop only after a successful ExecStart). logind picks the operation
+# before the first of those runs, so a drop-in first written there makes that
+# one sleep a plain suspend in s2idle.
+AFTER_HIBERNATE_HOOK=$(cat << 'EOF'
+#!/bin/sh
+# After a hibernate resume, sleep in s2idle with suspend-then-hibernate until
+# the next restart: deep sleep has failed to wake on boots that had resumed
+# from hibernate.
+# systemd-sleep reads this drop-in each time it starts; the name sorts after
+# the usual drop-ins in /etc/systemd/sleep.conf.d, so these settings win.
+# "pre" and "post" (before sleep, after wake) look in the kernel log;
+# "fallback" writes without looking (setup.sh, from the journal). Cannot tell
+# means s2idle. Exits non-zero only when the fallback could not be written.
+DIR=/run/systemd/sleep.conf.d
+DROPIN=$DIR/90-after-hibernate.conf
+WANT='[Sleep]
+AllowSuspendThenHibernate=yes
+MemorySleepMode=s2idle
+HibernateDelaySec=3h
+HibernateOnACPower=no'
+if [ -e "$DROPIN" ] || [ -L "$DROPIN" ]; then
+    # Anything there but exactly these settings is replaced.
+    [ -f "$DROPIN" ] && [ "$(cat "$DROPIN" 2>/dev/null)" = "$WANT" ] && exit 0
+elif [ "$1" != fallback ]; then
+    if LOG=$(dmesg) && [ -n "$LOG" ]; then
+        case $LOG in
+            *"PM: hibernation: hibernation exit"*) ;;
+            *) exit 0 ;;
+        esac
+    else
+        echo "s2idle-after-hibernate: cannot read the kernel log, falling back to s2idle" >&2
+    fi
+fi
+mkdir -p "$DIR" || exit 1
+# Written beside it and renamed, so systemd never reads half a file (it takes
+# only names ending in .conf). -T: a directory there is an error, not a target.
+TMP=$(mktemp "$DIR/.after-hibernate.XXXXXX") || exit 1
+if printf '%s\n' "$WANT" > "$TMP" && chmod 644 "$TMP" && mv -T "$TMP" "$DROPIN"; then
+    exit 0
+fi
+rm -f "$TMP"
+exit 1
+EOF
+)
+# The two sleep.conf files. MemorySleepMode= makes systemd write the mode to
+# /sys/power/mem_sleep on every suspend, so it holds even before the next
+# reboot. The second is what earlier releases wrote; there HibernateOnACPower=no
+# keeps a plugged-in laptop from hibernating when the delay passes.
+SLEEP_CONF_DEEP=$'[Sleep]\nAllowSuspendThenHibernate=no\nMemorySleepMode=deep'
+SLEEP_CONF_S2IDLE=$'[Sleep]\nAllowSuspendThenHibernate=yes\nHibernateDelaySec=3h\nHibernateOnACPower=no\nMemorySleepMode=s2idle'
+
+SLEEP_CONF=$SLEEP_CONF_S2IDLE
+if deep_sleep_model /sys/class/dmi/id/product_name; then
+    fallback_rc=0
+    install_sleep_action s2idle-after-hibernate "$AFTER_HIBERNATE_HOOK" "After a hibernate resume, sleep uses s2idle until the next restart" || fallback_rc=$?
+    if [ "$fallback_rc" -le 1 ] \
+        && fall_back_if_already_resumed "$SLEEP_ACTION_DIR/s2idle-after-hibernate"; then
+        # Only now: without the fallback the kernel's default stays s2idle.
+        drop_forced_s2idle /etc/default/grub /boot/grub/grub.cfg
+        SLEEP_CONF=$SLEEP_CONF_DEEP
+        SLEEP_CONF_LABEL="systemd: lid close is one deep sleep until opened; no hibernate while asleep"
+    else
+        SLEEP_CONF_LABEL="systemd: deep sleep NOT switched on, the after-hibernate fallback is not in place (see above); s2idle, hibernate after 3 hours"
+    fi
 else
-    print_skip "s2idle kernel parameter already set"
+    print_info "Deep sleep is not switched on for this model: it has only been seen to wake on a MacBookAir7,2. Keeping s2idle."
+    if ! grub_has_s2idle /etc/default/grub; then
+        print_info "Forcing s2idle suspend via kernel parameter..."
+        sudo sed -i 's/^\(GRUB_CMDLINE_LINUX_DEFAULT="[^"]*\)"/\1 mem_sleep_default=s2idle"/' /etc/default/grub
+        sudo update-grub
+        print_ok "Kernel set to s2idle suspend (takes full effect after reboot)"
+        REBOOT_REQUIRED=true
+    else
+        print_skip "s2idle kernel parameter already set"
+    fi
+    SLEEP_CONF_LABEL="systemd: s2idle suspend; hibernate after 3 hours on battery or at 5%"
 fi
 
-# systemd (power policy layer)
-# MemorySleepMode=s2idle makes systemd write s2idle to /sys/power/mem_sleep on
-# every mem suspend, so the fix holds even before the next reboot / if GRUB is
-# regenerated without the param.
-# Hibernate is the fallback, as on a Mac, not the normal path: on these
-# MacBooks about 1 resume in 30 fails because the firmware's memory map moved
-# by a page, and the session is lost (docs/sleep-and-hibernate.md). So a closed
-# lid stays in s2idle for 3 hours on battery (macOS's standby delay) and never
-# hibernates on AC power. systemd still hibernates at 5% battery whatever the
-# delay, so the battery can't run flat with the session only in RAM. The cost:
-# s2idle draws a few watts, so a laptop closed in a bag stays warm for longer.
-ensure_file /etc/systemd/sleep.conf \
-    $'[Sleep]\nAllowSuspendThenHibernate=yes\nHibernateDelaySec=3h\nHibernateOnACPower=no\nMemorySleepMode=s2idle' \
-    "systemd: s2idle suspend; hibernate after 3 hours on battery or at 5%" || true
+sleep_conf_rc=0
+ensure_file /etc/systemd/sleep.conf "$SLEEP_CONF" "$SLEEP_CONF_LABEL" || sleep_conf_rc=$?
+[ "$sleep_conf_rc" -eq 2 ] || warn_if_sleep_conf_overridden "$SLEEP_CONF"
 
 # Keep the user session unfrozen while the system sleeps (see
 # sleep_keeps_sessions_unfrozen): without this, one app waiting on the
@@ -2092,10 +2345,11 @@ fi
 
 # logind (lid policy layer)
 # logind now owns the lid (see logind-handle-lid-switch above). suspend-then-
-# hibernate = s2idle first for fast resume, then hibernate to swap after
-# HibernateDelaySec on battery, or at 5% battery: so a long close can't drain
-# the battery flat with the session only in RAM. logind-initiated lid actions
-# bypass polkit, so the hibernate-blocking rule below does not interfere.
+# hibernate = sleep in memory for fast resume, then hibernate to swap after 3
+# hours on battery or at 5%. Where deep sleep is on, sleep.conf (above)
+# disallows it, and logind runs a regular suspend instead. logind-initiated lid
+# actions bypass polkit, so the hibernate-blocking rule below does not
+# interfere.
 # Applies on next reboot (no logind restart, which would kill the session).
 LOGIND_LID_CONF=$(cat << 'EOF'
 [Login]
@@ -2104,7 +2358,7 @@ HandleLidSwitchExternalPower=suspend-then-hibernate
 HandleLidSwitchDocked=ignore
 EOF
 )
-if ensure_file /etc/systemd/logind.conf.d/10-lid.conf "$LOGIND_LID_CONF" "logind: lid close → suspend-then-hibernate (applies after a reboot)"; then
+if ensure_file /etc/systemd/logind.conf.d/10-lid.conf "$LOGIND_LID_CONF" "logind: lid close → suspend-then-hibernate, or suspend where sleep.conf disallows that (applies after a reboot)"; then
     REBOOT_REQUIRED=true
 fi
 
@@ -2121,12 +2375,12 @@ ensure_file /etc/polkit-1/rules.d/50-disable-hibernate.rules "$HIBERNATE_RULE" "
 
 # keyboard backlight (SMC-controlled peripheral layer)
 # The keyboard backlight is driven by applesmc on a separate power rail from
-# the display panel (intel_backlight). s2idle -- forced above because deep/S3
-# stopped resuming reliably on this hardware -- keeps far more of the system
-# powered than a real S3 sleep would have, and this LED is one of the things
-# that stays lit as a result: nothing tells it to turn off. Install a sleep
-# hook that forces it to 0 before suspend and restores whatever level was set
-# beforehand, on resume (install_sleep_action runs it on every sleep).
+# the display panel (intel_backlight). s2idle -- used after a hibernate resume
+# and on models without deep sleep, see above -- keeps far more of the system
+# powered than S3 does, and this LED is one of the things that stays lit as a result:
+# nothing tells it to turn off. Install a sleep hook that forces it to 0
+# before suspend and restores whatever level was set beforehand, on resume
+# (install_sleep_action runs it on every sleep).
 KBD_SUSPEND_HOOK=$(cat << 'EOF'
 #!/bin/sh
 # Force the SMC keyboard backlight off before suspend and restore it after.
