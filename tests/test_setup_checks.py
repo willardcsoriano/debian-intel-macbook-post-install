@@ -43,7 +43,8 @@ def function(name):
 def run(script, *args):
     """Run setup.sh functions plus script; returns (rc, stdout)."""
     code = PRELUDE + "".join(function(f) for f in ("ensure_file", "vscode_source_ok", "grub_drop_s2idle", "grub_cfg_has_s2idle", "grub_mentions_s2idle",
-                                                  "drop_forced_s2idle", "fall_back_if_already_resumed", "upower_time_policy",
+                                                  "drop_forced_s2idle", "fixed_battery_checks",
+                                                  "fall_back_if_already_resumed", "upower_time_policy",
                                                   "sleep_keeps_sessions_unfrozen", "managed_launcher",
                                                   "install_sleep_action"))
     r = subprocess.run(["bash", "-c", code + script, "_", *args],
@@ -469,10 +470,11 @@ class UpowerTimePolicy(unittest.TestCase):
 
 
 DEEP = ("[Sleep]\nAllowSuspendThenHibernate=yes\nMemorySleepMode=deep\nHibernateDelaySec=7d\n"
-        "HibernateOnACPower=no\n")
+        "HibernateOnACPower=no\nSuspendEstimationSec=1h\n")
 S2IDLE = ("[Sleep]\nAllowSuspendThenHibernate=yes\nHibernateDelaySec=3h\n"
           "HibernateOnACPower=no\nMemorySleepMode=s2idle\n")
-FALLBACK = "[Sleep]\nMemorySleepMode=s2idle\nHibernateDelaySec=3h\nHibernateOnACPower=no\n"
+FALLBACK = ("[Sleep]\nMemorySleepMode=s2idle\nHibernateDelaySec=3h\nHibernateOnACPower=no\n"
+            "SuspendEstimationSec=30min\n")
 CHECKS_DROPIN = "etc/systemd/system/systemd-suspend-then-hibernate.service.d/20-fixed-battery-checks.conf"
 RUN_DROPIN = "run/systemd/sleep.conf.d/90-after-hibernate.conf"
 BOOT_LOG = "Linux version 6.12\nPM: suspend entry (deep)\nPM: suspend exit\n"
@@ -563,6 +565,8 @@ class SleepModeSection(unittest.TestCase):
                      'ensure_file /etc/systemd/sleep.conf "$SLEEP_CONF" "$SLEEP_CONF_LABEL" || true')
         for old, new in (("/etc/default/grub", "$T/grub"),
                          ("/boot/grub/grub.cfg", "$T/grub.cfg"),
+                         (" /etc/systemd/system /var/lib/systemd/sleep ",
+                          ' "$T/etc/systemd/system" "$T/var/lib/systemd/sleep" '),
                          ("ensure_file /etc/systemd/sleep.conf ", 'ensure_file "$T/etc/systemd/sleep.conf" '),
                          ("\nDIR=/run/systemd/sleep.conf.d\n", f"\nDIR={self.dir}/run/systemd/sleep.conf.d\n")):
             self.assertIn(old, block)
@@ -575,6 +579,9 @@ class SleepModeSection(unittest.TestCase):
 
     def assert_deep(self, out):
         self.assertEqual(self.read("etc/systemd/sleep.conf"), DEEP)
+        self.assertEqual(self.read(CHECKS_DROPIN),
+                         f"[Service]\nInaccessiblePaths=-{self.dir}/var/lib/systemd/sleep\n")
+        self.assertTrue(os.path.isdir(self.path("var/lib/systemd/sleep")))
         self.assertTrue(self.exists("sbin/s2idle-after-hibernate"))
         self.assertTrue(self.exists("units/s2idle-after-hibernate.service"))
         self.assertIn("failed=0", out)
@@ -592,7 +599,7 @@ class SleepModeSection(unittest.TestCase):
         self.assertNotIn(P, self.read("grub.cfg"))
         self.assertFalse(self.exists(RUN_DROPIN))
         self.assertIn("reboot=true", out)
-        self.assertIn("OK: systemd: deep sleep; hibernate when", out)
+        self.assertIn("OK: systemd: deep sleep; battery checked hourly", out)
         self.assertEqual(self.read("journalctl-calls"), "-k -b 0 -q -o cat\n")
 
     def test_listed_model_rerun_changes_nothing(self):
@@ -651,12 +658,99 @@ class SleepModeSection(unittest.TestCase):
         grub = self.read("grub"), self.read("grub.cfg")
         self.assert_kept_s2idle(self.apply(), grub)
 
+    def test_no_fixed_checks_no_deep_sleep(self):
+        dropin_dir = os.path.dirname(CHECKS_DROPIN)
+        for name, env, block in (("drop-in cannot be written", "", dropin_dir),
+                                 ("state directory cannot be made", "", "var/lib/systemd"),
+                                 ("systemd does not apply it", "NOT_APPLIED=1; ", None)):
+            with self.subTest(name):
+                self.setUp()
+                self.previous_release()
+                if block:
+                    self.write(block, "a file where a directory goes\n")
+                grub = self.read("grub"), self.read("grub.cfg")
+                out = self.apply(env)
+                self.assert_kept_s2idle(out, grub)
+                self.assertIn("FAIL: Battery checks while asleep", out)
+
     def test_a_fallback_needed_now_and_not_writable_keeps_deep_sleep_off(self):
         self.previous_release()
         self.journal(RESUMED)
         self.write("run", "a file where a directory goes\n")
         grub = self.read("grub"), self.read("grub.cfg")
         self.assert_kept_s2idle(self.apply(), grub)
+
+class FixedBatteryChecks(unittest.TestCase):
+    """The drop-in that keeps suspend-then-hibernate away from systemd's saved
+    drain rate, so it checks the battery every SuspendEstimationSec=."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        self.state = os.path.join(self.dir, "var", "lib", "systemd", "sleep")
+        self.dropin = os.path.join(self.dir, CHECKS_DROPIN)
+
+    def apply(self, env=""):
+        calls = os.path.join(self.dir, "calls")
+        if os.path.exists(calls):
+            os.remove(calls)
+        _, out = run(f'set -uo pipefail; T="$1"; {env}' + SECTION_SYSTEMCTL +
+                     'fixed_battery_checks "$T/etc/systemd/system" "$T/var/lib/systemd/sleep"\n'
+                     'echo "rc=$? failed=${#FAILED[@]}"', self.dir)
+        with open(calls) if os.path.exists(calls) else open(os.devnull) as f:
+            return out, f.read()
+
+    def test_written_where_the_unit_reads_it_and_loaded(self):
+        out, calls = self.apply()
+        self.assertIn("rc=0 failed=0", out)
+        with open(self.dropin) as f:
+            self.assertEqual(f.read(), f"[Service]\nInaccessiblePaths=-{self.state}\n")
+        self.assertTrue(os.path.isdir(self.state))
+        self.assertIn("systemctl daemon-reload", calls)
+        self.assertIn("systemctl show -p InaccessiblePaths systemd-suspend-then-hibernate.service", calls)
+
+    def test_a_second_run_changes_nothing(self):
+        self.apply()
+        before = os.stat(self.dropin).st_mtime_ns
+        out, calls = self.apply()
+        self.assertIn("rc=1 failed=0", out)
+        self.assertNotIn("daemon-reload", calls)
+        self.assertEqual(os.stat(self.dropin).st_mtime_ns, before)
+
+    def test_a_failed_write_is_a_failure(self):
+        os.makedirs(os.path.dirname(os.path.dirname(self.dropin)))
+        with open(os.path.dirname(self.dropin), "w"):
+            pass
+        out, _ = self.apply()
+        self.assertIn("rc=2 failed=1", out)
+
+    def test_written_but_not_applied_is_a_failure(self):
+        out, _ = self.apply("NOT_APPLIED=1; ")
+        self.assertIn("FAIL: Battery checks while asleep", out)
+        self.assertIn("rc=2 failed=1", out)
+
+    def test_setup_points_it_at_systemds_directories(self):
+        self.assertIn("fixed_battery_checks /etc/systemd/system /var/lib/systemd/sleep ",
+                      setup_extract.setup_text())
+
+    def test_this_systemd_sleep_saves_its_rate_there(self):
+        """The path the drop-in hides is the one the installed binary uses."""
+        binary = "/usr/lib/systemd/systemd-sleep"
+        if not os.path.exists(binary):
+            self.skipTest("no systemd-sleep on this machine")
+        with open(binary, "rb") as f:
+            self.assertIn(b"/var/lib/systemd/sleep/battery_discharge_percentage_rate_per_hour", f.read())
+
+    @unittest.skipUnless(shutil.which("systemd-analyze"), "needs systemd-analyze")
+    def test_systemd_accepts_the_dropin(self):
+        self.apply()
+        unit = os.path.join(self.dir, "probe.service")
+        with open(unit, "w") as f:
+            f.write("[Unit]\nDescription=x\n\n[Service]\nType=oneshot\nExecStart=/bin/true\n")
+        shutil.copytree(os.path.dirname(self.dropin), unit + ".d")
+        r = subprocess.run(["systemd-analyze", "verify", unit], capture_output=True, text=True, timeout=60)
+        self.assertEqual([l for l in r.stderr.splitlines() if "probe.service" in l], [], r.stderr)
+
 
 AFTER_HIBERNATE = setup_extract.heredoc(r"^AFTER_HIBERNATE_HOOK=\$\(cat << 'EOF'$", "EOF")
 MARKER = "[ 5012.345678] PM: hibernation: hibernation exit\n"
@@ -779,6 +873,7 @@ class SleepAfterHibernate(unittest.TestCase):
             f.write("[Sleep]\n")
         cases = {
             "empty file": lambda: open(self.path, "w").close(),
+            "an older version's settings": lambda: self.put(self.DROPIN.replace("SuspendEstimationSec=30min\n", "")),
             "half a file": lambda: self.put("[Sleep]\nMemorySleepMo"),
             "link to /dev/null": lambda: os.symlink("/dev/null", self.path),
             "link to another file": lambda: os.symlink(elsewhere, self.path),

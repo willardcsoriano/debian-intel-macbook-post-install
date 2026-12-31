@@ -317,6 +317,38 @@ drop_forced_s2idle() {
     fi
 }
 
+# Make systemd check the battery at a fixed interval while asleep. systemd
+# 257.13 plans each check of suspend-then-hibernate from a drain rate it saves
+# in STATE_DIR (src/sleep/battery-capacity.c); when it can't read that file,
+# the interval is SuspendEstimationSec= (src/sleep/sleep.c,
+# custom_timer_suspend). So its unit is kept out of STATE_DIR, which is made
+# first: a directory that is missing would be skipped, then created and used.
+# UNIT_ROOT is where local drop-ins go. Returns 0 = drop-in written now,
+# 1 = already in place, 2 = failed, or systemd would not apply it.
+fixed_battery_checks() {
+    local unit_root=$1 state_dir=$2 unit=systemd-suspend-then-hibernate.service rc
+    local label="Battery checks while asleep come at a fixed interval"
+    if ! sudo mkdir -p "$state_dir"; then
+        print_fail "$label (cannot make $state_dir)"
+        FAILED+=("$label")
+        return 2
+    fi
+    ensure_file "$unit_root/$unit.d/20-fixed-battery-checks.conf" \
+        "[Service]
+InaccessiblePaths=-$state_dir" "$label"
+    rc=$?
+    [ "$rc" -eq 2 ] && return 2
+    [ "$rc" -eq 0 ] && sudo systemctl daemon-reload >>"$LOG_FILE" 2>&1
+    # What counts is what systemd will apply, not the file.
+    if ! systemctl show -p InaccessiblePaths "$unit" 2>/dev/null \
+        | grep -E "[= ]-?$state_dir( |\$)" > /dev/null; then
+        print_fail "$label (systemd does not apply it to $unit)"
+        FAILED+=("$label")
+        return 2
+    fi
+    return "$rc"
+}
+
 # The sleep action reads the kernel's ring buffer, which forgets. A hibernate
 # resume from earlier in this boot is looked for in the journal, and if it is
 # there, or the journal can't tell, ACTION writes its fallback at once.
@@ -2139,18 +2171,34 @@ xfconf_set -c xfce4-power-manager -p /xfce4-power-manager/lock-screen-suspend-hi
 xfconf_set -c xfce4-power-manager -p /xfce4-power-manager/logind-handle-lid-switch -s true --create -t bool
 print_ok "XFCE configured — lid handling delegated to logind"
 
-# systemd (power policy layer)
-# One case still needs s2idle. In the journal of April-May 2026, every deep
-# sleep that never woke came on a boot that had already resumed from
-# hibernate: 4 failures in 18 such tries, against 0 in 24 on boots with no
-# hibernate resume (docs/sleep-and-hibernate.md). So once the kernel log shows
-# a hibernate resume, this sleep action writes a drop-in that brings back
-# s2idle and the 3-hour hibernate until the next restart (/run is emptied at
-# boot). The kernel prints the same line when a hibernate fails without
+# kernel and systemd (suspend mechanism and power policy layers)
+# A closed lid sleeps in deep mode (S3, suspend to RAM). Hibernate is only a
+# guard, because on these MacBooks about 1 resume in 30 fails when the firmware's memory map moves by a page, and the
+# session is lost (docs/sleep-and-hibernate.md). Deep sleep is switched on only
+# with both of its safeguards in place:
+#
+# 1. The after-hibernate fallback (the sleep action below). In the kernel
+# journal of April-May 2026, every deep sleep that never woke came on a boot
+# that had already resumed from hibernate: 4 failures in 18 such tries, against
+# 0 in 24 on boots with no hibernate resume. So once the
+# kernel log shows a hibernate resume, the action writes a drop-in that brings
+# back s2idle and the 3-hour hibernate until the next restart (/run is emptied
+# at boot). The kernel prints the same line when a hibernate fails without
 # powering off; falling back then too is intended. It runs before each sleep,
 # and again after the wake unless that first run failed (systemd runs ExecStop
-# only after a successful ExecStart). Deep sleep is switched on below only if
-# this action installed.
+# only after a successful ExecStart).
+#
+# 2. Battery checks at a fixed interval (fixed_battery_checks). systemd 257.13
+# checks the battery on a timer, and hibernates when a check finds it at 5% or
+# below, only with HibernateDelaySec= set (src/sleep/sleep.c, execute_s2h and
+# custom_timer_suspend, read 2026-12-31). Without a delay it relies on the
+# battery alarm and a firmware wake-up type that records a power-on, not a wake
+# from sleep. The 7-day delay is what selects the timed checks, and is longer
+# than a charge is expected to last asleep. Left alone, systemd would plan each
+# check from a drain rate rounded down to whole percent per hour, possibly past
+# a flat battery; kept from that rate, it checks every SuspendEstimationSec=.
+# Not yet observed on hardware (2026-12-31): a check hibernating at low
+# battery.
 AFTER_HIBERNATE_HOOK=$(cat << 'EOF'
 #!/bin/sh
 # After a hibernate resume, sleep in s2idle until the next restart: deep sleep
@@ -2165,7 +2213,8 @@ DROPIN=$DIR/90-after-hibernate.conf
 WANT='[Sleep]
 MemorySleepMode=s2idle
 HibernateDelaySec=3h
-HibernateOnACPower=no'
+HibernateOnACPower=no
+SuspendEstimationSec=30min'
 if [ -e "$DROPIN" ] || [ -L "$DROPIN" ]; then
     # Anything there but exactly these settings is replaced.
     [ -f "$DROPIN" ] && [ "$(cat "$DROPIN" 2>/dev/null)" = "$WANT" ] && exit 0
@@ -2190,40 +2239,28 @@ rm -f "$TMP"
 exit 1
 EOF
 )
+# The two sleep.conf files. MemorySleepMode= makes systemd write the mode to
+# /sys/power/mem_sleep on every suspend, so it holds even before the next
+# reboot. HibernateOnACPower=no keeps a plugged-in laptop from hibernating when
+# the delay passes. The second is what earlier releases wrote.
+SLEEP_CONF_DEEP=$'[Sleep]\nAllowSuspendThenHibernate=yes\nMemorySleepMode=deep\nHibernateDelaySec=7d\nHibernateOnACPower=no\nSuspendEstimationSec=1h'
+SLEEP_CONF_S2IDLE=$'[Sleep]\nAllowSuspendThenHibernate=yes\nHibernateDelaySec=3h\nHibernateOnACPower=no\nMemorySleepMode=s2idle'
+
+SLEEP_CONF=$SLEEP_CONF_S2IDLE
 fallback_rc=0
 install_sleep_action s2idle-after-hibernate "$AFTER_HIBERNATE_HOOK" "After a hibernate resume, sleep uses s2idle until the next restart" || fallback_rc=$?
-
-# sleep.conf, with deep sleep or, if its fallback could not be installed, the
-# s2idle settings of earlier releases.
-#
-# MemorySleepMode=deep makes systemd write deep to /sys/power/mem_sleep on
-# every suspend, so it holds even before the next reboot.
-# HibernateDelaySec=7d is there to make systemd check the battery on a timer,
-# which is what hibernates it at 5% (systemd 257.13 src/sleep/sleep.c,
-# execute_s2h and custom_timer_suspend, read 2026-12-31). Without a delay, and
-# with a battery alarm set, it suspends once with no timer and hibernates only
-# if the firmware's wake-up type says APM Timer, which records a power-on, not
-# a wake from sleep. 7 days is longer than a charge is expected to last asleep,
-# so in practice only the battery check hibernates. The cost: the laptop wakes
-# briefly on a timer while closed, about hourly until systemd has a discharge
-# rate for the battery, then at its own estimate. HibernateOnACPower=no keeps a
-# plugged-in laptop from hibernating when the 7 days pass. Not yet observed:
-# that check firing in deep sleep on this hardware (2026-12-31).
-# Hibernate is only a guard because on these MacBooks about 1 resume in 30
-# fails when the firmware's memory map moves by a page, and the session is lost
-# (docs/sleep-and-hibernate.md).
-SLEEP_CONF_DEEP=$'[Sleep]\nAllowSuspendThenHibernate=yes\nMemorySleepMode=deep\nHibernateDelaySec=7d\nHibernateOnACPower=no'
-SLEEP_CONF_S2IDLE=$'[Sleep]\nAllowSuspendThenHibernate=yes\nHibernateDelaySec=3h\nHibernateOnACPower=no\nMemorySleepMode=s2idle'
-if [ "$fallback_rc" -le 1 ] \
+checks_rc=0
+fixed_battery_checks /etc/systemd/system /var/lib/systemd/sleep || checks_rc=$?
+if [ "$fallback_rc" -le 1 ] && [ "$checks_rc" -le 1 ] \
     && fall_back_if_already_resumed "$SLEEP_ACTION_DIR/s2idle-after-hibernate"; then
-    # Only now: without the fallback the kernel's default stays s2idle.
+    # Only now: without the safeguards the kernel's default stays s2idle.
     drop_forced_s2idle /etc/default/grub /boot/grub/grub.cfg
     SLEEP_CONF=$SLEEP_CONF_DEEP
-    SLEEP_CONF_LABEL="systemd: deep sleep; hibernate when the battery is nearly empty"
+    SLEEP_CONF_LABEL="systemd: deep sleep; battery checked hourly, hibernates once a check finds it at 5% or below"
 else
-    SLEEP_CONF=$SLEEP_CONF_S2IDLE
-    SLEEP_CONF_LABEL="systemd: deep sleep NOT switched on, its after-hibernate fallback failed to install; s2idle, hibernate after 3 hours"
+    SLEEP_CONF_LABEL="systemd: deep sleep NOT switched on, a safeguard is not in place (see above); s2idle, hibernate after 3 hours"
 fi
+
 ensure_file /etc/systemd/sleep.conf "$SLEEP_CONF" "$SLEEP_CONF_LABEL" || true
 
 # Keep the user session unfrozen while the system sleeps (see
@@ -2236,8 +2273,8 @@ fi
 # logind (lid policy layer)
 # logind now owns the lid (see logind-handle-lid-switch above). suspend-then-
 # hibernate = sleep in memory for fast resume, then hibernate to swap before
-# the battery runs flat with the session only in RAM (and, after a hibernate
-# resume, after 3 hours; see sleep.conf above). logind-initiated lid actions
+# the battery runs flat with the session only in RAM (and, where sleep is
+# s2idle, after 3 hours; see sleep.conf above). logind-initiated lid actions
 # bypass polkit, so the hibernate-blocking rule below does not interfere.
 # Applies on next reboot (no logind restart, which would kill the session).
 LOGIND_LID_CONF=$(cat << 'EOF'
@@ -2265,8 +2302,8 @@ ensure_file /etc/polkit-1/rules.d/50-disable-hibernate.rules "$HIBERNATE_RULE" "
 # keyboard backlight (SMC-controlled peripheral layer)
 # The keyboard backlight is driven by applesmc on a separate power rail from
 # the display panel (intel_backlight). s2idle -- used after a hibernate resume,
-# see s2idle-after-hibernate above -- keeps far more of the system powered than
-# S3 does, and this LED is one of the things that stays lit as a result:
+# see s2idle-after-hibernate above -- keeps far more of the system
+# powered than S3 does, and this LED is one of the things that stays lit as a result:
 # nothing tells it to turn off. Install a sleep hook that forces it to 0
 # before suspend and restores whatever level was set beforehand, on resume
 # (install_sleep_action runs it on every sleep).
