@@ -43,7 +43,7 @@ def function(name):
 def run(script, *args):
     """Run setup.sh functions plus script; returns (rc, stdout)."""
     code = PRELUDE + "".join(function(f) for f in ("ensure_file", "vscode_source_ok", "deep_sleep_model", "grub_has_s2idle",
-                                                  "grub_drop_s2idle", "grub_cfg_has_s2idle", "grub_mentions_s2idle",
+                                                  "grub_drop_s2idle", "grub_cfg_has_s2idle", "grub_sets_s2idle",
                                                   "drop_forced_s2idle", "fixed_battery_checks",
                                                   "fall_back_if_already_resumed", "warn_if_sleep_mode_overridden", "upower_time_policy",
                                                   "sleep_keeps_sessions_unfrozen", "managed_launcher",
@@ -410,6 +410,8 @@ class DropForcedS2idle(unittest.TestCase):
             "indented": f'  GRUB_CMDLINE_LINUX_DEFAULT="quiet {P}"\n',
             "continued": f'GRUB_CMDLINE_LINUX_DEFAULT="quiet \\\n{P}"\n',
             "other variable": f'GRUB_CMDLINE_LINUX="{P}"\n' + default_line("quiet"),
+            "recovery entries": f'GRUB_CMDLINE_LINUX_RECOVERY="single {P}"\n' + default_line("quiet"),
+            "through a variable": f'MODE="{P}"\nGRUB_CMDLINE_LINUX_DEFAULT="quiet $MODE"\n',
         }
         for name, text in forms.items():
             with self.subTest(form=name):
@@ -423,6 +425,19 @@ class DropForcedS2idle(unittest.TestCase):
                 self.assertIn("reboot=false failed=0", out)
                 self.assertEqual(updates, 0)
                 self.assertEqual(self.read("grub"), text)
+
+    def test_a_variable_grub_does_not_use_does_not_stop_the_retry(self):
+        unused = f'GRUB_CMDLINE_LINUX_DEFAULT_OLD="{P}"\n'
+        self.write("grub", default_line(f"quiet {P}") + unused)
+        self.write("grub.cfg", cfg_line(f"quiet {P}"))
+        self.apply("UPDATE_FAILS=1; ")
+        self.assertIn(P, self.read("grub.cfg"))
+        out, updates = self.apply()
+        self.assertEqual(updates, 1)
+        self.assertIn("OK: Removed the forced s2idle", out)
+        self.assertNotIn("WARN:", out)
+        self.assertNotIn(P, self.read("grub.cfg"))
+        self.assertEqual(self.read("grub"), default_line("quiet") + unused)
 
     def test_a_kernel_line_from_somewhere_else_is_named_without_a_reboot(self):
         self.write("grub", default_line("quiet"))

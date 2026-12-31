@@ -300,10 +300,17 @@ grub_cfg_has_s2idle() {
     sudo grep -qE '^[[:space:]]*linux[[:space:]](.*[[:space:]])?mem_sleep_default=s2idle([[:space:]]|$)' "$1" 2>/dev/null
 }
 
-# The parameter is set anywhere in FILE outside a comment, in whatever form.
-grub_mentions_s2idle() {
-    sed -e 's/^[[:space:]]*#.*//' -e 's/[[:space:]]#.*//' "$1" 2>/dev/null \
-        | grep -E '(^|[[:space:]"'\''=])mem_sleep_default=s2idle([[:space:]"'\''\;]|$)' > /dev/null
+# FILE itself puts the parameter on a kernel line, in whatever form. It is
+# read as grub-mkconfig reads it, by sourcing it, so a variable GRUB does not
+# use does not count.
+grub_sets_s2idle() {
+    # shellcheck disable=SC2016  # expanded by the inner shell
+    env -i sh -c 'set -f
+        . "$1" >/dev/null 2>&1
+        for word in $GRUB_CMDLINE_LINUX $GRUB_CMDLINE_LINUX_DEFAULT $GRUB_CMDLINE_LINUX_RECOVERY; do
+            [ "$word" = mem_sleep_default=s2idle ] && exit 0
+        done
+        exit 1' sh "$1" 2>/dev/null
 }
 
 # Take the forced s2idle off GRUB's defaults FILE and out of the grub.cfg CFG
@@ -311,16 +318,16 @@ grub_mentions_s2idle() {
 # where update-grub failed is finished by the next. A form of the setting that
 # grub_drop_s2idle does not edit is left alone and named.
 drop_forced_s2idle() {
-    local file=$1 cfg=$2 rc=0 mentioned=false stale=false
+    local file=$1 cfg=$2 rc=0 still_set=false stale=false
     grub_drop_s2idle "$file" || rc=$?
     if [ "$rc" -eq 2 ]; then
         print_fail "Removing mem_sleep_default=s2idle from $file"
         FAILED+=("GRUB sleep parameter")
         return 2
     fi
-    grub_mentions_s2idle "$file" && mentioned=true
+    grub_sets_s2idle "$file" && still_set=true
     grub_cfg_has_s2idle "$cfg" && stale=true
-    if [ "$rc" -eq 0 ] || { $stale && ! $mentioned; }; then
+    if [ "$rc" -eq 0 ] || { $stale && ! $still_set; }; then
         [ "$rc" -eq 0 ] && REBOOT_REQUIRED=true
         if ! sudo update-grub >>"$LOG_FILE" 2>&1; then
             print_fail "update-grub after removing the s2idle kernel parameter (see $LOG_FILE; run: sudo update-grub)"
@@ -330,13 +337,13 @@ drop_forced_s2idle() {
         if ! grub_cfg_has_s2idle "$cfg"; then
             REBOOT_REQUIRED=true
             print_ok "Removed the forced s2idle kernel parameter (takes full effect after reboot)"
-        elif ! $mentioned; then
+        elif ! $still_set; then
             print_warning "mem_sleep_default=s2idle is still on a kernel line of $cfg: something besides $file puts it there (see /etc/default/grub.d and /etc/grub.d)"
         fi
-    elif ! $mentioned; then
+    elif ! $still_set; then
         print_skip "No forced s2idle kernel parameter"
     fi
-    if $mentioned; then
+    if $still_set; then
         print_warning "$file still sets mem_sleep_default=s2idle in a form this script does not edit: remove it there, then run: sudo update-grub"
     fi
 }
