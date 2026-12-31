@@ -9,7 +9,8 @@ daily-usable laptop: a mandatory pre-change snapshot via Timeshift (so the
 whole run can be undone), an XFCE desktop, automatic security updates that
 actually run on battery power, a hardened Broadcom WiFi rebuild chain,
 NetworkManager, macOS-style keyboard remapping via keyd, working
-suspend/resume (deep sleep on lid close, with suspend-then-hibernate), a bcm5974 touchpad
+suspend/resume (lid suspend-then-hibernate, in deep sleep on a MacBookAir7,2
+and s2idle elsewhere), a bcm5974 touchpad
 resume fix, the reverse-engineered FaceTime HD webcam and microphone
 drivers, and a curated set of everyday applications. An optional theming
 script gives XFCE a macOS-style look — the WhiteSur theme in light and dark
@@ -787,27 +788,28 @@ means it survives kernel updates without any manual intervention.
 - xfce4-battery-plugin — battery level and charging status in taskbar
 - xfce4-power-manager — lid close triggers suspend and screen lock.
   Password required on wake.
-- Closing the lid keeps your session in memory, as a Mac does: the laptop
-  sleeps in deep mode (S3, `/etc/systemd/sleep.conf`). Hibernate is only the
-  guard for a battery about to run out, because on these MacBooks about 1
-  resume in 30 fails: the firmware moves a page of its memory map, the kernel
-  refuses the saved image, and the laptop starts fresh. The file sets
-  `HibernateDelaySec=7d` so that systemd checks the battery on a timer and
-  hibernates it at 5%; without a delay it would rely on the battery's alarm,
-  which is not expected to hibernate (systemd 257.13 `src/sleep/sleep.c`,
-  `execute_s2h` and `custom_timer_suspend`, read 2026-12-31). The closed laptop
-  therefore wakes briefly on a timer, about hourly until systemd has a
-  discharge rate, then at its own estimate. As of 2026-12-31 the 5% check has
-  not yet been observed firing in deep sleep on this hardware.
+- Closing the lid keeps your session in memory, as a Mac does. On a
+  MacBookAir7,2 the laptop sleeps in deep mode (S3,
+  `/etc/systemd/sleep.conf`). It is the only model deep sleep has been seen to
+  wake on, so every other model keeps s2idle, as before: hibernate after 3
+  hours on battery or at 5%, never while plugged in.
+- With deep sleep, hibernate is only the guard for a battery about to run out,
+  because on these MacBooks about 1 resume in 30 fails: the firmware moves a
+  page of its memory map, the kernel refuses the saved image, and the laptop
+  starts fresh. The closed laptop wakes briefly once an hour to check the
+  battery, and hibernates once a check finds it at 5% or below. For that,
+  `sleep.conf` sets a 7-day hibernate delay, and a drop-in for
+  `systemd-suspend-then-hibernate.service` keeps systemd from planning the
+  checks from its saved discharge rate (systemd 257.13 source, read
+  2026-12-31). As of 2026-12-31 a check has not been observed hibernating on
+  this hardware.
 - Deep sleep has failed to wake on boots that had already resumed from
   hibernate. After such a resume a small service,
   `s2idle-after-hibernate.service`, goes back to s2idle, with hibernate after
   3 hours on battery, until you restart. s2idle draws a few watts, so a laptop
-  closed in a bag stays warm then. If that service fails to install, deep
-  sleep is not switched on. Older versions of this script forced s2idle on the
-  kernel command line; a run removes that. The details, and how to check each
-  part yourself, are in
-  [docs/sleep-and-hibernate.md](docs/sleep-and-hibernate.md).
+  closed in a bag stays warm then. If either safeguard fails to install, deep
+  sleep is not switched on. The details, and how to check each part yourself,
+  are in [docs/sleep-and-hibernate.md](docs/sleep-and-hibernate.md).
 - Sleep doesn't pause your whole session first. systemd's default is to
   freeze every user program before sleeping, and that can deadlock: an app
   in the middle of reading a file through the document portal can never be

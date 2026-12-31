@@ -2,7 +2,7 @@
 
 ## Overview
 
-Closing the lid keeps your session in memory, the way a Mac does: the laptop sleeps in deep mode (S3, suspend to RAM). Hibernate to disk is only the guard for a battery about to run out, because resuming from it is unreliable on these MacBooks. Over eight months on one MacBookAir7,2, 17 of about 520 resumes failed: the firmware had moved part of its memory map by one 4 KiB page, so the kernel refused the saved session and started fresh. systemd checks the battery on a timer and hibernates it at 5%; as of 2026-12-31 that has not yet been observed in deep sleep on this hardware (see [The low-battery guard](#the-low-battery-guard)). Deep sleep has one known risk: in April and May 2026 it failed to wake only on boots that had already resumed from hibernate. So after such a resume the laptop goes back to s2idle, with hibernate after 3 hours, until the next restart. This page explains the design at three levels: what you see, which parts of the system are involved, and what the kernel checks. It also records why the settings were chosen, what is still unexplained, and how to check each part yourself.
+Closing the lid keeps your session in memory, the way a Mac does. On a MacBookAir7,2 the laptop sleeps in deep mode (S3, suspend to RAM). Every other model keeps s2idle until deep sleep has been seen to wake on it. Hibernate to disk is only a guard, because resuming from it is unreliable on these MacBooks. Over eight months on one MacBookAir7,2, 17 of about 520 resumes failed: the firmware had moved part of its memory map by one 4 KiB page, so the kernel refused the saved session and started fresh. In deep sleep, systemd wakes hourly to check the battery and hibernates once it finds it at 5% or below; as of 2026-12-31 such a check has not been observed hibernating on this hardware. Deep sleep has one known risk: in April and May 2026 it failed to wake only on boots that had already resumed from hibernate. So after such a resume the laptop goes back to s2idle, with hibernate after 3 hours, until the next restart. This page explains the design at three levels: what you see, which parts of the system are involved, and what the kernel checks. It also records why the settings were chosen, what is still unexplained, and how to check each part yourself.
 
 ## Table of Contents
 
@@ -19,19 +19,25 @@ Closing the lid keeps your session in memory, the way a Mac does: the laptop sle
 
 ## High level: what you see
 
+On a MacBookAir7,2:
+
 | Situation | What happens | Waking up |
 |---|---|---|
-| Lid closed, on battery or plugged in | Sleeps in memory, in deep mode | Instant; nothing lost |
-| Battery runs down to 5% while asleep | Hibernates to the swap partition. Not yet observed in deep sleep on this hardware (see [The low-battery guard](#the-low-battery-guard)) | Slower, because the session is read back from disk. About 1 time in 30, it can't be read back, and the laptop starts fresh without your session. |
-| Lid closed after the laptop has resumed from hibernate, until the next restart | Sleeps in s2idle. On battery it hibernates after 3 hours, or at 5%; plugged in, it never does | Instant before it hibernates; after that, as above |
-| Battery critically low while awake | UPower's critical action (`HybridSleep`) saves the session to disk, then sleeps | Instant if the battery lasts. If not, the session is read back from disk, which failed often in the logs (see "Still unexplained") |
+| Lid closed, on battery or plugged in | Sleeps in memory, in deep mode. About once an hour it wakes briefly to check the battery and sleeps again | Instant; nothing lost |
+| A check finds the battery at 5% or below, on battery | Hibernates to the swap partition. Not yet observed on this hardware (see [The low-battery guard](#the-low-battery-guard)) | Slower, because the session is read back from disk. About 1 time in 30, it can't be read back, and the laptop starts fresh without your session. |
+| Lid closed after the laptop has resumed from hibernate, until the next restart | Sleeps in s2idle, with a battery check every 30 minutes. On battery it hibernates after 3 hours, or at 5%; plugged in, it never does | Instant before it hibernates; after that, as above |
+| Battery critically low while awake | UPower's critical action (`HybridSleep`) saves the session to disk, then sleeps, now in deep mode: systemd applies `MemorySleepMode=` to hybrid sleep too. The deep-sleep record below does not cover this path | Instant if the battery lasts. If not, the session is read back from disk, which failed often in the logs (see "Still unexplained") |
 
-A real Mac keeps the session in memory too. On portables, `pmset` defaults to `hibernatemode 3`, with an image on disk as the backup for power loss, and Apple's standby moves a sleeping notebook to that image after 3 hours on battery. This setup does not copy the 3-hour step: macOS resumes from its image every time, and here about 1 hibernate in 30 loses the session.
+On every other model, nothing changes from earlier releases: s2idle, hibernate after 3 hours on battery or at 5%, never while plugged in. Deep sleep is left off because it has been seen to wake only on a MacBookAir7,2, and reports for other models are mixed ([omarchy#1840](https://github.com/basecamp/omarchy/issues/1840)).
+
+A real Mac keeps the session in memory too. On portables, `pmset` defaults to `hibernatemode 3`, with an image on disk as the backup for power loss, and Apple's standby moves a sleeping notebook to that image after 3 hours on battery. This setup does not copy the 3-hour step for deep sleep: macOS resumes from its image every time, and here about 1 hibernate in 30 loses the session.
 
 What this costs:
-- **Battery in deep sleep:** not yet measured on this hardware.
-- **Timer wakes:** the closed laptop wakes briefly to check the battery, about hourly until systemd has a discharge rate for it, then at systemd's own estimate.
-- **After a hibernate resume:** s2idle draws a few watts, so until you restart, a laptop closed in a bag stays warm for 3 hours or more. This laptop's worn battery holds about 35 Wh, so a 3-hour close uses roughly 15–25% of a full charge. Two measurements of the draw disagree, 3 W from UPower's history and about 1.75 W from systemd's own estimate. A wake partway through, such as a brief lid open, starts the 3 hours again, and the journal has shown a closed lid take 6 hours to hibernate instead of 3 (#108, not fixed).
+- **Battery in deep sleep:** drain not yet measured on this hardware.
+- **Timer wakes:** the closed laptop wakes briefly once an hour to check the battery.
+- **In s2idle** (other models, and after a hibernate resume): it draws a few watts, so a laptop closed in a bag stays warm for 3 hours or more. This laptop's worn battery holds about 35 Wh, so a 3-hour close uses roughly 15–25% of a full charge. Two measurements of the draw disagree, 3 W from UPower's history and about 1.75 W from systemd's own estimate. A wake partway through, such as a brief lid open, starts the 3 hours again, and the journal has shown a closed lid take 6 hours to hibernate instead of 3 (#108, not fixed).
+
+One deep sleep of real length so far: on 2026-12-31 (kernel 6.12.122), on a boot with no hibernate resume, a lid close of 2 h 8 min woke on lid open with the session intact. Its battery level is not a drain figure, because the charger was connected at the close.
 
 ## Mid level: the parts involved
 
@@ -39,17 +45,21 @@ What this costs:
 |---|---|---|---|
 | XFCE power manager | xfconf `xfce4-power-manager` | Hands the lid switch to logind (`logind-handle-lid-switch=true`), because XFCE has no suspend-then-hibernate action | setup.sh, Battery and Power Management |
 | logind | `/etc/systemd/logind.conf.d/10-lid.conf` | A lid close runs `suspend-then-hibernate`, on battery and on AC alike. It applies after a reboot. | setup.sh, Battery and Power Management |
-| systemd-sleep | `/etc/systemd/sleep.conf` | `MemorySleepMode=deep`, `HibernateDelaySec=7d`, `HibernateOnACPower=no`. It is read on every sleep, so a change applies from the next one. If the fallback sleep action fails to install, setup.sh keeps the earlier s2idle settings instead | setup.sh, Battery and Power Management |
-| Fallback sleep action | `/usr/local/sbin/s2idle-after-hibernate`, run by `s2idle-after-hibernate.service` | After a wake, and before the next sleep, looks in the kernel log for a hibernate resume. If there is one, writes the drop-in below | setup.sh, Battery and Power Management |
-| Fallback drop-in | `/run/systemd/sleep.conf.d/90-after-hibernate.conf` | `MemorySleepMode=s2idle`, `HibernateDelaySec=3h`, `HibernateOnACPower=no`. It overrides `sleep.conf`, and `/run` is emptied at boot, so a restart returns to deep sleep | the sleep action |
+| Model list | `/sys/class/dmi/id/product_name` | Deep sleep and the three rows marked "deep" apply only when the whole name is `MacBookAir7,2` | setup.sh (`deep_sleep_model`) |
+| systemd-sleep | `/etc/systemd/sleep.conf` | Deep: `MemorySleepMode=deep`, `HibernateDelaySec=7d`, `HibernateOnACPower=no`, `SuspendEstimationSec=1h`. Otherwise: `MemorySleepMode=s2idle`, `HibernateDelaySec=3h`, `HibernateOnACPower=no`. Read on every sleep, so a change applies from the next one | setup.sh, Battery and Power Management |
+| Fixed battery checks (deep) | `/etc/systemd/system/systemd-suspend-then-hibernate.service.d/20-fixed-battery-checks.conf` | `InaccessiblePaths=-/var/lib/systemd/sleep`, so every check comes `SuspendEstimationSec=` after the last | setup.sh (`fixed_battery_checks`) |
+| Fallback sleep action (deep) | `/usr/local/sbin/s2idle-after-hibernate`, run by `s2idle-after-hibernate.service` | Before each sleep and after the wake, looks in the kernel log for a hibernate resume. If there is one, or the log can't be read, writes the drop-in below. setup.sh also looks once, in this boot's journal | setup.sh, Battery and Power Management |
+| Fallback drop-in (deep) | `/run/systemd/sleep.conf.d/90-after-hibernate.conf` | `MemorySleepMode=s2idle`, `HibernateDelaySec=3h`, `HibernateOnACPower=no`, `SuspendEstimationSec=30min`. It overrides `sleep.conf`, and `/run` is emptied at boot, so a restart returns to deep sleep | the sleep action |
 | UPower | `/etc/UPower/UPower.conf` | Its critical-battery action, `HybridSleep`, triggers when little time remains, not at a percentage (`UsePercentageForPolicy=false`) | setup.sh (`upower_time_policy`) |
-| Kernel | `/etc/default/grub`; `/etc/initramfs-tools/conf.d/resume` | The command line no longer names a sleep mode (setup.sh removes `mem_sleep_default=s2idle`, which older versions added; from the next boot). The resume file names the swap partition to resume from at boot | setup.sh removes the GRUB parameter; the Debian installer wrote the resume file |
+| Kernel | `/etc/default/grub`; `/etc/initramfs-tools/conf.d/resume` | Deep: the command line names no sleep mode (setup.sh removes `mem_sleep_default=s2idle`, which earlier versions added; from the next boot). Otherwise: `mem_sleep_default=s2idle`. The resume file names the swap partition to resume from at boot | setup.sh sets the GRUB parameter; the Debian installer wrote the resume file |
 
-How the fallback knows: the kernel logs `PM: hibernation: hibernation exit` when a hibernation is over, and after a resume that is the running system. It logs the same line when a hibernate attempt fails without powering off, and when a hybrid sleep wakes from memory (`kernel/power/hibernate.c`, `hibernate()`). The action falls back in those cases too.
+Deep sleep is switched on only when the fallback action and the fixed-checks drop-in are both in place. If either fails, the s2idle settings are written and the run lists the failure. After writing `sleep.conf`, setup.sh warns if another file in `sleep.conf.d` sets a different `MemorySleepMode=`.
 
-How systemd 257 runs suspend-then-hibernate with `HibernateDelaySec=` set, as it is here both normally (7 days) and after a hibernate resume (3 hours) (`man 5 systemd-sleep.conf`, and `src/sleep/sleep.c`):
+How the fallback knows: the kernel logs `PM: hibernation: hibernation exit` when a hibernation is over, and after a resume that is the running system. It logs the same line when a hibernate attempt fails without powering off, and when a hybrid sleep wakes from memory (`kernel/power/hibernate.c`, `hibernate()`). The action falls back in those cases too, from the next sleep: the sleep that follows a failed hibernate at once runs in the same `systemd-sleep` process, with the settings it had already loaded (`execute_s2h`).
+
+How systemd 257 runs suspend-then-hibernate with `HibernateDelaySec=` set, as it is here in both cases (`man 5 systemd-sleep.conf`, and `src/sleep/sleep.c`):
 1. It suspends with a wake-up timer on the real-time clock.
-2. Each time the timer fires, it reads the battery level and discharge rate, works out when to check next (never later than the hibernate time), and suspends again. Until it has a rate it checks after an hour (`SuspendEstimationSec=`).
+2. Each time the timer fires, it reads the battery level, works out when to check next (never later than the hibernate time), and suspends again. With the deep settings the next check is always `SuspendEstimationSec=` later (see [The low-battery guard](#the-low-battery-guard)). The s2idle settings let systemd estimate it from a saved discharge rate, except after a hibernate resume on a model with deep sleep, where the drop-in also hides that rate.
 3. It hibernates once the battery is at 5% or below, or `HibernateDelaySec` has passed, whichever comes first.
 4. On AC power, with `HibernateOnACPower=no`, each check moves the hibernate time a full delay ahead, so it never arrives while plugged in. After you unplug, hibernate comes at the first check that finds the laptop on battery with the time passed. With the 3-hour delay, that can be anywhere from soon after unplugging to 3 hours later, depending on when the last check on AC happened.
 5. Any wake that isn't systemd's own timer ends the cycle, such as opening the lid briefly. The next lid close starts the delay again.
@@ -63,16 +73,18 @@ Two neighbours also matter:
 
 ## The low-battery guard
 
-systemd 257.13 has two ways to run suspend-then-hibernate (`src/sleep/sleep.c`, `execute_s2h` and `custom_timer_suspend`, read 2026-12-31), and `HibernateDelaySec=` chooses between them:
+This section is about deep sleep. It rests on systemd 257.13's source, read 2026-12-31.
 
-- **No delay set, and the battery reports an `alarm`,** as this laptop's does: it suspends once, with no timer. After the wake it hibernates only if the firmware's SMBIOS wake-up type says APM Timer. That field records what powered the machine on, so a wake from sleep is not expected to change it, and this path is not expected to hibernate.
-- **A delay set:** it wakes on a timer (`CLOCK_BOOTTIME_ALARM`), and at the top of every cycle checks whether the battery is discharging and at 5% or below. If it is, it hibernates.
+**Why there is a hibernate delay.** `execute_s2h` in `src/sleep/sleep.c` has two ways to run suspend-then-hibernate:
 
-The delay is therefore 7 days: it is there to select the timed checks, and is longer than a charge is expected to last asleep, so that in practice only the battery check hibernates. `HibernateOnACPower=no` keeps a plugged-in laptop from hibernating when the 7 days pass. The cost is that the laptop wakes briefly while closed.
+- **No `HibernateDelaySec=`, and the battery reports an `alarm`,** as this laptop's does: it suspends once, with no timer. After the wake it hibernates only if the firmware's SMBIOS wake-up type says APM Timer. That field records what powered the machine on, so a wake from sleep is not expected to change it, and this path is not expected to hibernate.
+- **A delay set:** `custom_timer_suspend` wakes on a timer (`CLOCK_BOOTTIME_ALARM`), and at the top of every cycle checks whether the battery is discharging and at 5% or below (`battery_is_discharging_and_low`). If it is, it hibernates.
 
-When the next check comes is systemd's estimate (`src/sleep/battery-capacity.c`): it aims 30 minutes before the battery would be empty at the last measured rate, not at 5%. The rate is stored in whole percent per hour, rounded down. If the estimate is too long, the battery can run flat before the check, and the session is lost.
+The delay is 7 days: it is there to select the timed checks, and is longer than a charge is expected to last asleep, so that in practice only the battery check hibernates. `HibernateOnACPower=no` keeps a plugged-in laptop from hibernating when the 7 days pass.
 
-As of 2026-12-31 the 5% check has not been observed firing in deep sleep on this hardware.
+**Why the checks come at a fixed interval.** Left alone, systemd plans the next check from a discharge rate it saves in `/var/lib/systemd/sleep/`, aiming 30 minutes before the battery would be empty (`get_total_suspend_interval` in `src/sleep/battery-capacity.c`). The rate is stored in whole percent per hour, rounded down (`estimate_battery_discharge_rate_per_hour`), so the check can be planned after the battery is already flat. When the file can't be read (`get_battery_discharge_rate`), `custom_timer_suspend` uses `SuspendEstimationSec=` for that cycle, and a failure to write it (`put_battery_discharge_rate`) is logged and ignored. A drop-in for `systemd-suspend-then-hibernate.service` therefore makes the directory inaccessible to it, so every cycle is `SuspendEstimationSec=` long.
+
+As of 2026-12-31, neither a check hibernating at low battery nor the service sleeping with that directory inaccessible has been observed on this hardware.
 
 ## Low level: why hibernate resumes fail
 
@@ -94,11 +106,11 @@ The occasional shift follows boots that didn't end normally. Every shifted boot 
 
 ## The deep-sleep record
 
-From the kernel journal for 2026-04-06 to 2026-05-24, when this laptop slept in deep mode: 42 attempts, 38 woke.
+From the kernel journal for 2026-04-07 to 2026-05-24, when this laptop slept in deep mode, counted 2026-12-31: 40 attempts, 36 woke.
 
 | When it went to sleep | Woke | Never woke |
 |---|---|---|
-| No resume from hibernate earlier in that boot | 24 | 0 |
+| No resume from hibernate earlier in that boot | 22 | 0 |
 | At least one resume from hibernate earlier in that boot | 14 | 4 |
 
 - **All 4 failures followed a hibernate resume in the same boot** (2026-05-14, 05-16, 05-18 and 05-24). Successful deep sleeps came in between, on boots that had not hibernated.
@@ -108,7 +120,7 @@ From the kernel journal for 2026-04-06 to 2026-05-24, when this laptop slept in 
 
 The split was found by looking at these same attempts, and the counts are small, so it is a lead, not a tested result.
 
-**Re-test, 2026-12-31** (kernel 6.12.122, systemd 257): one deep sleep entered S3 and resumed cleanly.
+**Re-tests, 2026-12-31** (kernel 6.12.122, systemd 257): one short deep sleep entered S3 and resumed cleanly, and a lid close of 2 h 8 min woke with the session intact.
 
 To count again (sudo, or the `adm` or `systemd-journal` group):
 
@@ -116,11 +128,11 @@ To count again (sudo, or the `adm` or `systemd-journal` group):
 journalctl _TRANSPORT=kernel --no-pager -o short-iso --since "2026-04-04" --until "2026-05-27" -g "Linux version|PM: suspend entry|PM: suspend exit|ACPI: PM: Waking up from system sleep state|Image signature found"
 ```
 
-A deep attempt counts as woken when a `PM: suspend exit` follows its `PM: suspend entry (deep)` before the next `Linux version` line. The journal drops its oldest entries as it grows: a second count on 2026-12-31 found a journal starting on 04-07, and 22 of 22 in the first row, with the second row unchanged.
+A deep attempt counts as woken when a `PM: suspend exit` follows its `PM: suspend entry (deep)` before the next `Linux version` line. The journal drops its oldest entries as it grows, so a later count can find fewer sleeps.
 
 ## Decision: deep sleep, with s2idle after a hibernate resume
 
-**The choice:** a closed lid sleeps in deep mode. `suspend-then-hibernate` runs with `HibernateDelaySec=7d`, so that systemd checks the battery on a timer and hibernate is in practice only the low-battery guard. Once a boot has resumed from hibernate, s2idle and the 3-hour hibernate come back until the next restart. setup.sh switches deep sleep on only if that fallback installed.
+**The choice:** on a MacBookAir7,2, a closed lid sleeps in deep mode. `suspend-then-hibernate` runs with `HibernateDelaySec=7d`, so that systemd checks the battery on a timer, and with systemd kept from its saved discharge rate, so that the timer is a fixed hour. Once a boot has resumed from hibernate, s2idle and the 3-hour hibernate come back until the next restart. Deep sleep is switched on only with both safeguards in place, and on no other model.
 
 **Why:** a closed lid should cost little battery and wake at once. Each hibernate risks the session, about 1 in 30 for a lid close, so it should happen only when the session would otherwise be lost. The record does not show deep sleep failing on its own, only after a hibernate resume.
 
@@ -128,18 +140,22 @@ A deep attempt counts as woken when a `PM: suspend exit` follows its `PM: suspen
 - **Keeping s2idle and fixing the 6-hour restart (#108):** every long close would still drain and heat the laptop for 3 hours.
 - **A short hibernate delay (10 minutes, and 30 minutes before that):** most lid closes became hibernates, and each one risked the session.
 - **No hibernate delay:** systemd then relies on the battery's alarm, and is not expected to hibernate (see [The low-battery guard](#the-low-battery-guard)).
+- **Letting systemd estimate when to check:** its rounded-down rate can put the check after the battery is flat.
+- **Deep sleep on every Intel MacBook:** all the evidence is from one MacBookAir7,2, and other models have reports of deep sleep not waking.
 - **Deep sleep with macOS's 3-hour standby:** hibernate still loses the session about 1 time in 30, and deep sleep after a hibernate resume is the combination that failed.
 - **Plain suspend with no hibernate:** a battery that runs flat loses the session with no warning.
 - **A hook in `/usr/lib/systemd/system-sleep`:** the manual calls these hacks and the folder belongs to packages; `install_sleep_action` is this repo's route.
 - **Patching or relaxing the kernel's check:** that would let a resume run over memory the firmware has moved, which risks corrupting memory.
 - **Kernel parameters (`memmap=`, `add_efi_memmap`, `nokaslr`):** they can't change the map the check covers (see the low level).
 
-systemd's `MemorySleepMode=` and suspend-then-hibernate do the main job as built in. Nothing built in changes the sleep mode after a hibernate resume, so that part is a small sleep action.
+systemd's `MemorySleepMode=`, suspend-then-hibernate and `InaccessiblePaths=` do the main job as built in. No setting turns the estimate off, so the drop-in denies it its input. Nothing built in changes the sleep mode after a hibernate resume, so that part is a small sleep action.
 
 **What would change it:**
 - deep sleep failing to wake on a boot that had not resumed from hibernate, which would break the lead
 - deep sleep waking after hibernate resumes on a newer kernel, which would make the fallback unnecessary
-- the 5% check not firing, or coming after the battery is already flat, which calls for a delay shorter than a charge lasts asleep
+- the 5% check not firing, or the service not sleeping with its directory inaccessible
+- deep sleep seen to wake on another model, which adds it to the list
+- a newer systemd that plans its checks differently
 - the measured drain of deep sleep being too high for the battery
 - the awake-hibernate investigation (#95) finding a trigger that can be avoided, or `HibernateMode=shutdown` (#95) proving to avoid the shifted map
 
@@ -147,7 +163,7 @@ systemd's `MemorySleepMode=` and suspend-then-hibernate do the main job as built
 
 Not yet known about deep sleep:
 - **Why it fails after a hibernate resume,** if the lead holds at all.
-- **Whether the 5% check fires, and in time** (see [The low-battery guard](#the-low-battery-guard)).
+- **Whether the 5% check fires** (see [The low-battery guard](#the-low-battery-guard)).
 - **What it draws** while the lid is closed.
 
 These are tracked in #95:
@@ -161,18 +177,22 @@ Commands marked "sudo" need it, because the kernel log is readable only by root 
 
 Checked on 2026-12-31 (Debian 13, kernel 6.12, systemd 257):
 
-- **The sleep settings systemd uses:** `systemd-analyze cat-config systemd/sleep.conf`. Files listed later win, and the fallback drop-in appears there while it is on.
+- **The sleep settings systemd uses:** `systemd-analyze cat-config systemd/sleep.conf`. Files listed later win.
 - **Sleep mode and hibernate method:** `cat /sys/power/mem_sleep /sys/power/disk`. The one in brackets is active.
-- **The kernel command line of this boot:** `cat /proc/cmdline`. After setup and a restart it has no `mem_sleep_default=`.
+- **The model name:** `cat /sys/class/dmi/id/product_name`
 - **Which mode each sleep used (sudo):** `sudo journalctl _TRANSPORT=kernel -g 'PM: suspend entry'`, ending `(deep)` or `(s2idle)`.
 - **The battery's alarm and full charge:** `cat /sys/class/power_supply/BAT0/alarm /sys/class/power_supply/BAT0/charge_full`
 - **The discharge rate systemd has saved:** `cat /var/lib/systemd/sleep/battery_discharge_percentage_rate_per_hour`. The second number is percent per hour.
 
 Not yet run on a laptop with this design installed:
 
+- **That the service still sleeps with the directory inaccessible (to be confirmed on the laptop):** close the lid, open it, then `sudo journalctl -b -u systemd-suspend-then-hibernate.service` shows no failure.
+- **What the service is denied:** `systemctl show -p InaccessiblePaths systemd-suspend-then-hibernate.service`
+- **The settings and the fallback:** `systemd-analyze cat-config systemd/sleep.conf` shows deep, and the fallback drop-in too while it is on.
+- **The kernel command line:** `cat /proc/cmdline`. On a MacBookAir7,2, after setup and a restart, it has no `mem_sleep_default=`.
 - **Whether the fallback is on:** `cat /run/systemd/sleep.conf.d/90-after-hibernate.conf`. No such file means deep sleep.
 - **The fallback's service:** `systemctl status s2idle-after-hibernate.service`
-- **Whether this boot's log shows a hibernate resume (sudo):** `sudo dmesg | grep 'PM: hibernation: hibernation exit'`
+- **Whether this boot's log shows a hibernate resume (sudo):** `sudo journalctl -k -b 0 | grep 'PM: hibernation: hibernation exit'`
 - **Whether a closed laptop checked its battery and hibernated (sudo):** `sudo journalctl -b -u systemd-suspend-then-hibernate.service`
 
 Checked on 2026-12-03:

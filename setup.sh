@@ -2228,7 +2228,7 @@ print_ok "XFCE configured — lid handling delegated to logind"
 # 1. The after-hibernate fallback (the sleep action below). In the kernel
 # journal of April-May 2026, every deep sleep that never woke came on a boot
 # that had already resumed from hibernate: 4 failures in 18 such tries, against
-# 0 in 24 on boots with no hibernate resume. So once the
+# 0 in 22 on boots with no hibernate resume (counted 2026-12-31). So once the
 # kernel log shows a hibernate resume, the action writes a drop-in that brings
 # back s2idle and the 3-hour hibernate until the next restart (/run is emptied
 # at boot). The kernel prints the same line when a hibernate fails without
