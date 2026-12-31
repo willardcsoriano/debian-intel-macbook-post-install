@@ -43,7 +43,7 @@ def function(name):
 def run(script, *args):
     """Run setup.sh functions plus script; returns (rc, stdout)."""
     code = PRELUDE + "".join(function(f) for f in ("ensure_file", "vscode_source_ok", "grub_drop_s2idle", "grub_cfg_has_s2idle", "grub_mentions_s2idle",
-                                                  "drop_forced_s2idle", "upower_time_policy",
+                                                  "drop_forced_s2idle", "fall_back_if_already_resumed", "upower_time_policy",
                                                   "sleep_keeps_sessions_unfrozen", "managed_launcher",
                                                   "install_sleep_action"))
     r = subprocess.run(["bash", "-c", code + script, "_", *args],
@@ -593,6 +593,7 @@ class SleepModeSection(unittest.TestCase):
         self.assertFalse(self.exists(RUN_DROPIN))
         self.assertIn("reboot=true", out)
         self.assertIn("OK: systemd: deep sleep; hibernate when", out)
+        self.assertEqual(self.read("journalctl-calls"), "-k -b 0 -q -o cat\n")
 
     def test_listed_model_rerun_changes_nothing(self):
         self.previous_release()
@@ -605,6 +606,23 @@ class SleepModeSection(unittest.TestCase):
         self.assertNotIn("OK:", out)
         self.assertIn("reboot=false failed=0", out)
         self.assertNotIn("WARN:", out)
+
+    def test_a_boot_that_already_resumed_gets_the_fallback_at_once(self):
+        self.journal(RESUMED)  # dmesg, stubbed empty of it, no longer has the line
+        out = self.apply()
+        self.assert_deep(out)
+        self.assertEqual(self.read(RUN_DROPIN), FALLBACK)
+        self.assertIn("INFO: This boot has resumed from hibernate", out)
+
+    def test_a_journal_that_cannot_tell_means_the_fallback(self):
+        for name, log, rc in (("unreadable", BOOT_LOG, 1), ("empty", "", 0),
+                              ("start of the boot gone", "PM: suspend exit\n", 0)):
+            with self.subTest(journal=name):
+                shutil.rmtree(self.path("run"), ignore_errors=True)
+                self.journal(log, rc)
+                out = self.apply()
+                self.assertEqual(self.read(RUN_DROPIN), FALLBACK)
+                self.assertIn("WARN: Cannot read this whole boot's kernel log", out)
 
     def assert_kept_s2idle(self, out, grub_before):
         self.assertEqual(self.read("etc/systemd/sleep.conf"), S2IDLE)
@@ -633,6 +651,13 @@ class SleepModeSection(unittest.TestCase):
         grub = self.read("grub"), self.read("grub.cfg")
         self.assert_kept_s2idle(self.apply(), grub)
 
+    def test_a_fallback_needed_now_and_not_writable_keeps_deep_sleep_off(self):
+        self.previous_release()
+        self.journal(RESUMED)
+        self.write("run", "a file where a directory goes\n")
+        grub = self.read("grub"), self.read("grub.cfg")
+        self.assert_kept_s2idle(self.apply(), grub)
+
 AFTER_HIBERNATE = setup_extract.heredoc(r"^AFTER_HIBERNATE_HOOK=\$\(cat << 'EOF'$", "EOF")
 MARKER = "[ 5012.345678] PM: hibernation: hibernation exit\n"
 NO_MARKER = ("[    0.000000] Linux version 6.12\n[  100.000000] PM: suspend entry (deep)\n"
@@ -647,7 +672,7 @@ class SleepAfterHibernate(unittest.TestCase):
     free of any override a root service could be steered with."""
 
     DIR_LINE = "DIR=/run/systemd/sleep.conf.d\n"
-    DROPIN = "[Sleep]\nMemorySleepMode=s2idle\nHibernateDelaySec=3h\nHibernateOnACPower=no\n"
+    DROPIN = FALLBACK
 
     def setUp(self):
         self.dir = tempfile.mkdtemp()
@@ -705,12 +730,10 @@ class SleepAfterHibernate(unittest.TestCase):
                 self.assertEqual(os.stat(self.path).st_mode & 0o777, 0o644)
 
     def test_no_hibernate_resume_writes_nothing(self):
-        for text in (NO_MARKER, ""):
-            for when in ("pre", "post"):
-                with self.subTest(when=when, log=text[:20]):
-                    self.kernel_log(text)
-                    self.assertEqual(self.act(when), 0)
-                    self.assertFalse(os.path.exists(self.confd))
+        for when in ("pre", "post"):
+            with self.subTest(when=when):
+                self.assertEqual(self.act(when), 0)
+                self.assertFalse(os.path.exists(self.confd))
 
     def test_a_second_wake_leaves_the_file_alone(self):
         self.kernel_log(MARKER)
@@ -730,13 +753,72 @@ class SleepAfterHibernate(unittest.TestCase):
         self.assertEqual(self.act("pre"), 0)
         self.assertEqual(self.read(), self.DROPIN)
 
-    def test_an_unreadable_kernel_log_fails_and_writes_nothing(self):
-        for when in ("pre", "post"):
+    def test_a_kernel_log_that_cannot_be_read_means_the_fallback(self):
+        for log, rc in ((NO_MARKER, 1), ("", 1), ("", 0)):
+            for when in ("pre", "post"):
+                with self.subTest(log=log[:10], rc=rc, when=when):
+                    shutil.rmtree(self.confd, ignore_errors=True)
+                    self.kernel_log(log, rc=rc)
+                    r = subprocess.run([self.script, when], capture_output=True, text=True, timeout=30,
+                                       env=dict(os.environ, PATH=self.bin + ":/usr/bin:/bin"))
+                    self.assertEqual(r.returncode, 0)
+                    self.assertEqual(r.stderr, "s2idle-after-hibernate: cannot read the kernel log, "
+                                               "falling back to s2idle\n")
+                    self.assertEqual(self.read(), self.DROPIN)
+
+    def test_fallback_writes_without_looking(self):
+        self.stub("dmesg", f"touch {shlex.quote(self.dir)}/looked; exit 1")
+        self.assertEqual(self.act("fallback"), 0)
+        self.assertEqual(self.read(), self.DROPIN)
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "looked")))
+
+    def test_anything_else_at_the_path_is_replaced(self):
+        """Whatever the log says: something there that is not the settings."""
+        elsewhere = os.path.join(self.dir, "elsewhere")
+        with open(elsewhere, "w") as f:
+            f.write("[Sleep]\n")
+        cases = {
+            "empty file": lambda: open(self.path, "w").close(),
+            "half a file": lambda: self.put("[Sleep]\nMemorySleepMo"),
+            "link to /dev/null": lambda: os.symlink("/dev/null", self.path),
+            "link to another file": lambda: os.symlink(elsewhere, self.path),
+            "dangling link": lambda: os.symlink(self.path + ".nope", self.path),
+            "a pipe": lambda: os.mkfifo(self.path),
+        }
+        for name, make in cases.items():
+            for when in ("pre", "post", "fallback"):
+                with self.subTest(name, when=when):
+                    shutil.rmtree(self.confd, ignore_errors=True)
+                    os.makedirs(self.confd)
+                    make()
+                    self.assertEqual(self.act(when), 0)
+                    self.assertFalse(os.path.islink(self.path))
+                    self.assertTrue(os.path.isfile(self.path))
+                    self.assertEqual(self.read(), self.DROPIN)
+                    self.assertEqual(self.files(), ["90-after-hibernate.conf"])
+        with open(elsewhere) as f:
+            self.assertEqual(f.read(), "[Sleep]\n", "wrote through the link")
+
+    def put(self, text):
+        with open(self.path, "w") as f:
+            f.write(text)
+
+    def test_a_directory_at_the_path_fails_and_is_left(self):
+        os.makedirs(self.path)
+        for when in ("pre", "post", "fallback"):
             with self.subTest(when=when):
-                # even one that printed the marker before failing
-                self.kernel_log(MARKER, rc=1)
                 self.assertNotEqual(self.act(when), 0)
-                self.assertFalse(os.path.exists(self.confd))
+                self.assertEqual(self.files(), ["90-after-hibernate.conf"])
+                self.assertEqual(os.listdir(self.path), [])
+    def test_a_link_to_a_directory_is_replaced_not_followed(self):
+        target = os.path.join(self.dir, "a-directory")
+        os.makedirs(target)
+        os.makedirs(self.confd)
+        os.symlink(target, self.path)
+        self.assertEqual(self.act("fallback"), 0)
+        self.assertFalse(os.path.islink(self.path))
+        self.assertEqual(self.read(), self.DROPIN)
+        self.assertEqual(os.listdir(target), [])
 
     def test_a_folder_that_cannot_be_made_fails(self):
         self.kernel_log(MARKER)

@@ -317,6 +317,27 @@ drop_forced_s2idle() {
     fi
 }
 
+# The sleep action reads the kernel's ring buffer, which forgets. A hibernate
+# resume from earlier in this boot is looked for in the journal, and if it is
+# there, or the journal can't tell, ACTION writes its fallback at once.
+# Returns 2 only when that fallback is needed and could not be written.
+fall_back_if_already_resumed() {
+    local action=$1 log
+    # "Linux version" is the first kernel line of a boot: without it the
+    # journal no longer holds the whole boot.
+    if log=$(sudo timeout 30 journalctl -k -b 0 -q -o cat 2>/dev/null) && [[ $log == *"Linux version "* ]]; then
+        [[ $log == *"PM: hibernation: hibernation exit"* ]] || return 0
+        print_info "This boot has resumed from hibernate: sleep stays s2idle until the next restart"
+    else
+        print_warning "Cannot read this whole boot's kernel log from the journal: sleep stays s2idle until the next restart"
+    fi
+    if ! sudo "$action" fallback >>"$LOG_FILE" 2>&1; then
+        print_fail "Writing the s2idle fallback for this boot"
+        FAILED+=("s2idle fallback for this boot")
+        return 2
+    fi
+}
+
 # UPower's low-battery policy (CriticalPowerAction) goes by time remaining,
 # not percentage. These batteries can report a full capacity far above their
 # design: one reported 490 Wh on a 54 Wh battery, so a 36% charge read as 2%
@@ -2126,29 +2147,43 @@ print_ok "XFCE configured — lid handling delegated to logind"
 # a hibernate resume, this sleep action writes a drop-in that brings back
 # s2idle and the 3-hour hibernate until the next restart (/run is emptied at
 # boot). The kernel prints the same line when a hibernate fails without
-# powering off; falling back then too is intended. It runs after every wake,
-# and again before the next sleep in case that one failed. Deep sleep is
-# switched on below only if this action installed.
+# powering off; falling back then too is intended. It runs before each sleep,
+# and again after the wake unless that first run failed (systemd runs ExecStop
+# only after a successful ExecStart). Deep sleep is switched on below only if
+# this action installed.
 AFTER_HIBERNATE_HOOK=$(cat << 'EOF'
 #!/bin/sh
 # After a hibernate resume, sleep in s2idle until the next restart: deep sleep
 # has failed to wake only on boots that had resumed from hibernate.
 # systemd-sleep reads this drop-in each time it starts; the name sorts after
 # the usual drop-ins in /etc/systemd/sleep.conf.d, so these settings win.
+# "pre" and "post" (before sleep, after wake) look in the kernel log;
+# "fallback" writes without looking (setup.sh, from the journal). Cannot tell
+# means s2idle. Exits non-zero only when the fallback could not be written.
 DIR=/run/systemd/sleep.conf.d
 DROPIN=$DIR/90-after-hibernate.conf
-[ -e "$DROPIN" ] && exit 0
-LOG=$(dmesg) || exit 1
-case $LOG in
-    *"PM: hibernation: hibernation exit"*) ;;
-    *) exit 0 ;;
-esac
+WANT='[Sleep]
+MemorySleepMode=s2idle
+HibernateDelaySec=3h
+HibernateOnACPower=no'
+if [ -e "$DROPIN" ] || [ -L "$DROPIN" ]; then
+    # Anything there but exactly these settings is replaced.
+    [ -f "$DROPIN" ] && [ "$(cat "$DROPIN" 2>/dev/null)" = "$WANT" ] && exit 0
+elif [ "$1" != fallback ]; then
+    if LOG=$(dmesg) && [ -n "$LOG" ]; then
+        case $LOG in
+            *"PM: hibernation: hibernation exit"*) ;;
+            *) exit 0 ;;
+        esac
+    else
+        echo "s2idle-after-hibernate: cannot read the kernel log, falling back to s2idle" >&2
+    fi
+fi
 mkdir -p "$DIR" || exit 1
 # Written beside it and renamed, so systemd never reads half a file (it takes
-# only names ending in .conf).
+# only names ending in .conf). -T: a directory there is an error, not a target.
 TMP=$(mktemp "$DIR/.after-hibernate.XXXXXX") || exit 1
-if printf '%s\n' '[Sleep]' 'MemorySleepMode=s2idle' 'HibernateDelaySec=3h' 'HibernateOnACPower=no' > "$TMP" \
-    && chmod 644 "$TMP" && mv "$TMP" "$DROPIN"; then
+if printf '%s\n' "$WANT" > "$TMP" && chmod 644 "$TMP" && mv -T "$TMP" "$DROPIN"; then
     exit 0
 fi
 rm -f "$TMP"
@@ -2179,18 +2214,16 @@ install_sleep_action s2idle-after-hibernate "$AFTER_HIBERNATE_HOOK" "After a hib
 # (docs/sleep-and-hibernate.md).
 SLEEP_CONF_DEEP=$'[Sleep]\nAllowSuspendThenHibernate=yes\nMemorySleepMode=deep\nHibernateDelaySec=7d\nHibernateOnACPower=no'
 SLEEP_CONF_S2IDLE=$'[Sleep]\nAllowSuspendThenHibernate=yes\nHibernateDelaySec=3h\nHibernateOnACPower=no\nMemorySleepMode=s2idle'
-case $fallback_rc in
-    0|1)
-        # Only now: without the fallback the kernel's default stays s2idle.
-        drop_forced_s2idle /etc/default/grub /boot/grub/grub.cfg
-        SLEEP_CONF=$SLEEP_CONF_DEEP
-        SLEEP_CONF_LABEL="systemd: deep sleep; hibernate when the battery is nearly empty"
-        ;;
-    *)
-        SLEEP_CONF=$SLEEP_CONF_S2IDLE
-        SLEEP_CONF_LABEL="systemd: deep sleep NOT switched on, its after-hibernate fallback failed to install; s2idle, hibernate after 3 hours"
-        ;;
-esac
+if [ "$fallback_rc" -le 1 ] \
+    && fall_back_if_already_resumed "$SLEEP_ACTION_DIR/s2idle-after-hibernate"; then
+    # Only now: without the fallback the kernel's default stays s2idle.
+    drop_forced_s2idle /etc/default/grub /boot/grub/grub.cfg
+    SLEEP_CONF=$SLEEP_CONF_DEEP
+    SLEEP_CONF_LABEL="systemd: deep sleep; hibernate when the battery is nearly empty"
+else
+    SLEEP_CONF=$SLEEP_CONF_S2IDLE
+    SLEEP_CONF_LABEL="systemd: deep sleep NOT switched on, its after-hibernate fallback failed to install; s2idle, hibernate after 3 hours"
+fi
 ensure_file /etc/systemd/sleep.conf "$SLEEP_CONF" "$SLEEP_CONF_LABEL" || true
 
 # Keep the user session unfrozen while the system sleeps (see
