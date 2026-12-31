@@ -9,7 +9,8 @@ daily-usable laptop: a mandatory pre-change snapshot via Timeshift (so the
 whole run can be undone), an XFCE desktop, automatic security updates that
 actually run on battery power, a hardened Broadcom WiFi rebuild chain,
 NetworkManager, macOS-style keyboard remapping via keyd, working
-suspend/resume (s2idle plus lid suspend-then-hibernate), a bcm5974 touchpad
+suspend/resume (on lid close, one deep sleep on a MacBookAir7,2, and s2idle
+suspend-then-hibernate elsewhere), a bcm5974 touchpad
 resume fix, the reverse-engineered FaceTime HD webcam and microphone
 drivers, and a curated set of everyday applications. An optional theming
 script gives XFCE a macOS-style look — the WhiteSur theme in light and dark
@@ -787,15 +788,29 @@ means it survives kernel updates without any manual intervention.
 - xfce4-battery-plugin — battery level and charging status in taskbar
 - xfce4-power-manager — lid close triggers suspend and screen lock.
   Password required on wake.
-- Closing the lid keeps your session in memory, as a Mac does. On battery it
-  hibernates after 3 hours, or sooner if the battery reaches 5%; plugged in,
-  it never hibernates (`/etc/systemd/sleep.conf`). Hibernate is only the
-  fallback because on these MacBooks about 1 resume in 30 fails: the firmware
-  moves a page of its memory map, the kernel refuses the saved image, and the
-  laptop starts fresh. Suspend is s2idle, since deep sleep stopped waking
-  reliably on these MacBooks, and s2idle draws a few watts, so a laptop
-  closed in a bag stays warm. The details, and how to check each part yourself, are in
-  [docs/sleep-and-hibernate.md](docs/sleep-and-hibernate.md).
+- Closing the lid keeps your session in memory, as a Mac does. On a
+  MacBookAir7,2 it is one deep sleep (S3, `/etc/systemd/sleep.conf`) until
+  you open the lid: no timer wakes it and nothing hibernates it, on battery
+  or plugged in. **A close long enough to empty the battery loses
+  the session**, so save your work before leaving it closed for a long time
+  on battery. UPower's critical-battery action still applies while you are
+  using the laptop.
+- It is the only model deep sleep has been seen to wake on, so every other
+  model keeps s2idle, as before: hibernate after 3 hours on battery or at
+  5%, never while plugged in.
+- There is no low-battery timer because deep sleep failed to wake when
+  entered straight after a wake, and systemd's `suspend-then-hibernate`
+  suspends again as soon as each timed check is done. `sleep.conf` sets
+  `AllowSuspendThenHibernate=no`, so a lid close runs a plain suspend
+  instead (systemd 257.13 source, read 2027-01-01; not yet observed on this
+  hardware).
+- Deep sleep has also failed to wake on boots that had already resumed from
+  hibernate. After such a resume a small service,
+  `s2idle-after-hibernate.service`, goes back to s2idle, with hibernate after
+  3 hours on battery, until you restart. s2idle draws a few watts, so a laptop
+  closed in a bag stays warm then. If the service fails to install, deep
+  sleep is not switched on. The details, and how to check each part yourself,
+  are in [docs/sleep-and-hibernate.md](docs/sleep-and-hibernate.md).
 - Sleep doesn't pause your whole session first. systemd's default is to
   freeze every user program before sleeping, and that can deadlock: an app
   in the middle of reading a file through the document portal can never be
