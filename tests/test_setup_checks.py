@@ -1040,6 +1040,7 @@ class SleepAfterHibernate(unittest.TestCase):
                 self.assertNotEqual(self.act(when), 0)
                 self.assertEqual(self.files(), ["90-after-hibernate.conf"])
                 self.assertEqual(os.listdir(self.path), [])
+
     def test_a_link_to_a_directory_is_replaced_not_followed(self):
         target = os.path.join(self.dir, "a-directory")
         os.makedirs(target)
