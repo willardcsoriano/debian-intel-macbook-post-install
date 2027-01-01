@@ -27,6 +27,26 @@ class SetupWritesValidKeyd(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertIn("cmd", order)
 
+    def test_both_option_keys_are_the_option_layer(self):
+        # On a Mac the two Option keys are the same key; a raw Alt must not remain.
+        main = {}
+        in_main = False
+        for raw in setup_extract.keyd_config().split("\n"):
+            line = raw.strip()
+            if line.startswith("["):
+                in_main = line == "[main]"
+            elif in_main and "=" in line and not line.startswith("#"):
+                key, value = (x.strip() for x in line.split("=", 1))
+                main[key] = value
+        self.assertEqual(main.get("leftalt"), "layer(option)")
+        self.assertEqual(main.get("rightalt"), main.get("leftalt"))
+
+    def test_fn_option_is_a_real_alt(self):
+        # Option sends no Alt, so Fn+Option (either side) is the way to type one
+        from test_apple_shortcuts import CONF
+        self.assertEqual(CONF["globe"].get("leftalt"), "layer(alt)")
+        self.assertEqual(CONF["globe"].get("rightalt"), "layer(alt)")
+
     def test_app_conf(self):
         _, layers = keyd_validate.validate(setup_extract.keyd_config(), "conf", KEYS)
         errors, _ = keyd_validate.validate(setup_extract.app_conf(), "app", KEYS, layers)
