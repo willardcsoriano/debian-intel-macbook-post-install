@@ -2,6 +2,13 @@
 
 Releases from v1.14.0 on are written here by release-please from the commit titles. Earlier releases are in the README's Version History and on the [GitHub Releases](https://github.com/willardcsoriano/debian-intel-macbook-post-install/releases) page.
 
+## [1.17.3](https://github.com/willardcsoriano/debian-intel-macbook-post-install/compare/v1.17.2...v1.17.3) (2026-12-31)
+
+
+### Bug Fixes
+
+* **power:** deep sleep on a closed MacBookAir7,2, s2idle after a hibernate resume ([08497f3](https://github.com/willardcsoriano/debian-intel-macbook-post-install/commit/08497f36bfd112360a2670c3cae070996f2855cc)), closes [#109](https://github.com/willardcsoriano/debian-intel-macbook-post-install/issues/109)
+
 ## [1.17.2](https://github.com/willardcsoriano/debian-intel-macbook-post-install/compare/v1.17.1...v1.17.2) (2026-12-05)
 
 
